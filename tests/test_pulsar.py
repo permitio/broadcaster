@@ -162,6 +162,31 @@ def test_an_event_loop_that_ends_without_a_disconnect_leaves_no_thread_waiting(
     assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
 
 
+async def test_a_failed_publish_does_not_wait_for_the_producer_to_close(
+    client: FakeClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    closing = threading.Event()
+    may_close = threading.Event()
+
+    def time_out(_producer: FakeProducer, _content: bytes) -> None:
+        raise RuntimeError("TimeOut")
+
+    def close(producer: FakeProducer) -> None:
+        closing.set()
+        producer.closed = may_close.wait(timeout=10)
+
+    monkeypatch.setattr(FakeProducer, "send", time_out)
+    monkeypatch.setattr(FakeProducer, "close", close)
+    async with Broadcast("pulsar://localhost") as broadcast:
+        try:
+            with pytest.raises(RuntimeError, match="TimeOut"):
+                await within(broadcast.publish("one", "lost"), 2)
+            assert await asyncio.to_thread(closing.wait, 5)
+        finally:
+            may_close.set()
+    assert client.producers[0].closed
+
+
 async def test_a_failed_connect_is_left_to_the_caller(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

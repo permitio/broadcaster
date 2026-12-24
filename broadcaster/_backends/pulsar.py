@@ -115,13 +115,18 @@ class PulsarBackend(BroadcastBackend):
             await asyncio.wait({opening})
         except asyncio.CancelledError:
             # The thread goes on. Left open, its consumer would take messages of the channel.
-            closing = asyncio.create_task(_close_when_open(opening))
-            self._closing.add(closing)
-            closing.add_done_callback(self._closing.discard)
+            self._close_in_background(opening)
             raise
         self._receiver_tasks[channel] = asyncio.create_task(
             self._receiver(channel, opening.result())
         )
+
+    def _close_in_background(
+        self, opening: asyncio.Task[pulsar.Producer] | asyncio.Task[pulsar.Consumer]
+    ) -> None:
+        closing = asyncio.create_task(_close_when_open(opening))
+        self._closing.add(closing)
+        closing.add_done_callback(self._closing.discard)
 
     @override
     async def unsubscribe(self, channel: str) -> None:
@@ -150,7 +155,8 @@ class PulsarBackend(BroadcastBackend):
             # Another publish that failed on this producer may have replaced it already.
             if self._producers.get(channel) is creating:
                 del self._producers[channel]
-                await _close_when_open(creating)
+                # A broker that did not answer the publish may not answer this for as long.
+                self._close_in_background(creating)
             raise
 
     @override
