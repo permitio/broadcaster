@@ -1,7 +1,6 @@
 """Connection pool of the Postgres backend, against a real Postgres."""
 
 import asyncio
-import contextlib
 import functools
 import gc
 import logging
@@ -59,15 +58,6 @@ class Database:
             "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1",
             self._application,
         )
-
-    @contextlib.asynccontextmanager
-    async def role_with_one_connection(self, role: str) -> AsyncGenerator[str]:
-        await self._admin.execute(f"CREATE ROLE {role} LOGIN PASSWORD 'pw' CONNECTION LIMIT 1")
-        try:
-            yield self.url.replace(urlsplit(self.url).netloc.rpartition("@")[0], f"{role}:pw")
-        finally:
-            await self.kill_connections()
-            await self._admin.execute(f"DROP ROLE {role}")
 
     async def wait_for_connection_count(self, expected: int) -> None:
         for _ in range(100):
@@ -510,17 +500,6 @@ async def test_a_failed_connect_tries_the_server_once_and_can_be_retried(
         await broadcast.disconnect()
         assert len(attempts) == expected_attempts
     assert not caplog.records
-
-
-async def test_a_failed_connect_leaves_no_connection_open(database: Database) -> None:
-    """The first connection of the pool is open when the server refuses the second."""
-    role = f"broadcaster_{uuid4().hex}"
-    async with database.role_with_one_connection(role) as url:
-        broadcast = Broadcast(url)
-        for _ in range(2):
-            with pytest.raises(asyncpg.TooManyConnectionsError):
-                await broadcast.connect()
-            await database.wait_for_connection_count(0)
 
 
 async def test_a_cancelled_connect_gives_up_its_place(

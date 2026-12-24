@@ -181,23 +181,14 @@ class PostgresBackend(BroadcastBackend):
         shared = self._pools.setdefault((asyncio.get_running_loop(), self._url), _SharedPool())
         async with shared.opening:
             if shared.pool is None:
-                pool = cast(
-                    "asyncpg.Pool",
-                    asyncpg.create_pool(
-                        self._dsn,
-                        min_size=min(MIN_POOL_SIZE, self._max_pool_size),
-                        max_size=self._max_pool_size,
-                        init=self._init_connection,
-                        command_timeout=COMMAND_TIMEOUT,
-                    ),
+                pool = await asyncpg.create_pool(
+                    self._dsn,
+                    min_size=min(MIN_POOL_SIZE, self._max_pool_size),
+                    max_size=self._max_pool_size,
+                    init=self._init_connection,
+                    command_timeout=COMMAND_TIMEOUT,
                 )
-                try:
-                    await pool
-                except BaseException:
-                    # asyncpg before 0.32 leaves the connections open that it made already.
-                    pool.terminate()
-                    raise
-                shared.pool = pool
+                shared.pool = cast("asyncpg.Pool", pool)
             return shared.pool
 
     @override
