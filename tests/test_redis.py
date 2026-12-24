@@ -616,6 +616,33 @@ async def test_subscriber_works_when_redis_py_renames_its_stream(
             server.unpause()
 
 
+async def test_disconnect_does_not_wait_for_a_message_that_cannot_be_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(redis_backend, "CLOSE_TIMEOUT_SECONDS", 0.2)
+    stop = asyncio.Event()
+
+    async def stop_reading(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await reader.read(65536)
+        # The answers to the two CLIENT SETINFO that redis-py starts with.
+        writer.write(b"+OK\r\n+OK\r\n")
+        await stop.wait()
+        writer.transport.abort()
+
+    async with await asyncio.start_server(stop_reading, "127.0.0.1", 0) as silent:
+        port = silent.sockets[0].getsockname()[1]
+        broadcast = Broadcast(f"redis://127.0.0.1:{port}")
+        await broadcast.connect()
+        publishing = asyncio.create_task(broadcast.publish("chatroom", "x" * 20_000_000))
+        await asyncio.sleep(0.1)
+        try:
+            await within(broadcast.disconnect(), 2)
+            with pytest.raises(BroadcastDisconnected):
+                await publishing
+        finally:
+            stop.set()
+
+
 async def test_next_published_waits_for_the_first_subscribe(server: RedisServer) -> None:
     backend = redis_backend.RedisBackend(server.url)
     await backend.connect()

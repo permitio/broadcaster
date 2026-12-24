@@ -141,6 +141,16 @@ def _tls_options(query: dict[str, str]) -> dict[str, Any]:
     return options
 
 
+class _TLSConnection(SSLConnection):
+    @override
+    def _connection_arguments(self) -> dict[str, Any]:
+        # Over TLS the socket closes after a goodbye, which a silent peer does not answer.
+        # asyncio would keep the socket open for 30 seconds, and redis-py has no option for it.
+        # Half of the time limit in _close(), which would otherwise leave the socket open.
+        goodbye = CLOSE_TIMEOUT_SECONDS / 2
+        return {**super()._connection_arguments(), "ssl_shutdown_timeout": goodbye}
+
+
 class RedisBackend(BroadcastBackend):
     """Redis PUB/SUB, on one connection that publishes and one that subscribes.
 
@@ -152,7 +162,7 @@ class RedisBackend(BroadcastBackend):
 
     def __init__(self, url: str) -> None:
         self._options = connection_options(url)
-        self._connection_class = SSLConnection if urlsplit(url).scheme == "rediss" else Connection
+        self._connection_class = _TLSConnection if urlsplit(url).scheme == "rediss" else Connection
         self._publisher: _Publisher | None = None
         self._subscriber: _Subscriber | None = None
 
@@ -451,7 +461,10 @@ class _Subscriber:
         while True:
             timeout = PING_TIMEOUT_SECONDS if pinged else PING_INTERVAL_SECONDS
             try:
-                reply = await connection.read_response(disable_decoding=True, timeout=timeout)
+                # close() cancels this read. It then closes the connection and waits for the end.
+                reply = await connection.read_response(
+                    disable_decoding=True, timeout=timeout, disconnect_on_error=False
+                )
             except ResponseError as refusal:
                 answered = self._unanswered.popleft()
                 if answered is not None and not answered.done():
@@ -528,7 +541,7 @@ async def _open(connection: Connection) -> None:
 
 async def _close(connection: Connection) -> None:
     try:
-        # Over TLS the socket closes after a goodbye, which a silent peer does not answer.
+        # Without a limit it waits for a peer that no longer reads what was sent.
         async with asyncio.timeout(CLOSE_TIMEOUT_SECONDS):
             await connection.disconnect()
     except (RedisError, OSError) as error:

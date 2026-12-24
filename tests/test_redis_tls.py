@@ -1,10 +1,10 @@
 """Redis connections with TLS, an ACL user and a database, against real servers."""
 
 import asyncio
+import gc
 import subprocess
-from collections.abc import AsyncGenerator, Iterator
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
 
 import pytest
 from redis.exceptions import AuthenticationError
@@ -93,16 +93,6 @@ def server() -> Iterator[RedisServer]:
         yield server
 
 
-@pytest.fixture(autouse=True)
-async def _sockets_close() -> AsyncGenerator[None]:
-    """Let the sockets of a test close, which over TLS takes a goodbye from Redis."""
-    yield
-    loop: Any = asyncio.get_running_loop()
-    async with asyncio.timeout(10):
-        while any(t._sock is not None for t in loop._transports.values()):  # noqa: ASYNC110 - asyncio has no event for it.
-            await asyncio.sleep(0.01)
-
-
 async def _assert_works(url: str) -> None:
     async with Broadcast(url) as broadcast, broadcast.subscribe("chatroom") as subscriber:
         await broadcast.publish("chatroom", "hello")
@@ -169,6 +159,34 @@ async def test_tls_disconnect_does_not_wait_for_a_silent_redis(
         tls_server.unpause()
 
 
+@pytest.mark.parametrize("silent", [False, True])
+def test_tls_disconnect_leaves_no_open_socket(
+    tls_server: RedisServer,
+    certificates: Certificates,
+    monkeypatch: pytest.MonkeyPatch,
+    silent: bool,  # noqa: FBT001 - a parameter of the test.
+) -> None:
+    """The loop ends right after it, and Python warns of a socket that is still open."""
+    monkeypatch.setattr(redis_backend, "CLOSE_TIMEOUT_SECONDS", 0.2)
+
+    async def connect_and_disconnect() -> None:
+        url = f"rediss://localhost:{tls_server.port}?ssl_ca_certs={certificates.ca}"
+        broadcast = Broadcast(url)
+        await broadcast.connect()
+        async with broadcast.subscribe("chatroom"):
+            pass
+        if silent:
+            tls_server.pause()
+        await within(broadcast.disconnect(), 2)
+
+    try:
+        asyncio.run(connect_and_disconnect())
+    finally:
+        if silent:
+            tls_server.unpause()
+    gc.collect()
+
+
 async def test_acl_user_and_database(tls_server: RedisServer, certificates: Certificates) -> None:
     tls_server.cli("ACL", "SETUSER", "app:team", "on", ">p@ss", "~*", "&*", "+@all")
     address = f"localhost:{tls_server.port}/1?ssl_ca_certs={certificates.ca}"
@@ -184,8 +202,12 @@ async def test_acl_user_and_database(tls_server: RedisServer, certificates: Cert
         await broadcast.publish("chatroom", "hello")
         assert await receive(subscriber, 1) == ["hello"]
 
+
+async def test_acl_user_with_a_wrong_password(server: RedisServer) -> None:
+    # Without TLS: redis-py does not wait for the TLS goodbye here, and the loop ends first.
+    server.cli("ACL", "SETUSER", "app:team", "on", ">p@ss", "~*", "&*", "+@all")
     with pytest.raises(AuthenticationError):
-        await Broadcast(f"rediss://app%3Ateam:wrong@{address}").connect()
+        await Broadcast(f"redis://app%3Ateam:wrong@localhost:{server.port}").connect()
 
 
 async def test_channels_are_shared_by_all_databases(server: RedisServer) -> None:
