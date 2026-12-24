@@ -137,6 +137,10 @@ use `?keepalives=0` to disable probes.
 postgres://localhost/broadcaster?keepalives_idle=60&keepalives_interval=15&keepalives_count=4
 ```
 
+A `publish()` or `subscribe()` that Postgres does not answer within 10 seconds raises
+`TimeoutError`. If Postgres does not answer the cancellation either, the connection is closed
+10 seconds later and every subscriber ends. `connect()` gives up after 60 seconds.
+
 ### Kafka
 
 Separate bootstrap servers with commas, as in `kafka://broker1:9092,broker2:9092`.

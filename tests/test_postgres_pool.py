@@ -7,7 +7,7 @@ import logging
 import os
 import socket
 import threading
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -284,21 +284,30 @@ async def test_a_killed_connection_ends_the_subscriber_and_frees_its_place(
 
 
 class SilentProxy:
-    """Forwards to Postgres until ``silence()``, then swallows everything."""
+    """Forwards to Postgres until ``silence()``, then swallows everything.
+
+    New connections are refused from then on, or forwarded after a ``failover()``.
+    """
 
     def __init__(self) -> None:
-        self._silent = False
+        self._refusing = False
+        self._silent: set[asyncio.StreamWriter] = set()
+        self._writers: set[asyncio.StreamWriter] = set()
         self._server: asyncio.Server
         self._handlers: set[asyncio.Task[None]] = set()
 
-    async def start(self, host: str, port: int) -> int:
+    async def start(self) -> None:
+        parts = urlsplit(PG_URL)
+        host, port = parts.hostname or "localhost", parts.port or 5432
+
         async def forward(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            self._writers.add(writer)
             while data := await reader.read(65536):
-                if not self._silent:
+                if writer not in self._silent:
                     writer.write(data)
 
         def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-            if self._silent:
+            if self._refusing:
                 writer.transport.abort()
             else:
                 self._handlers.add(asyncio.create_task(handle(reader, writer)))
@@ -312,10 +321,17 @@ class SilentProxy:
                 writer.transport.abort()
 
         self._server = await asyncio.start_server(serve, "127.0.0.1", 0)
-        return port_of(self._server)
+
+    def url_to(self, database: Database) -> str:
+        address = urlsplit(PG_URL).netloc.split("@")[-1]
+        return database.url.replace(address, f"127.0.0.1:{port_of(self._server)}")
+
+    def failover(self) -> None:
+        self._silent |= self._writers
 
     def silence(self) -> None:
-        self._silent = True
+        self.failover()
+        self._refusing = True
 
     async def close(self) -> None:
         await asyncio.sleep(0.1)  # asyncpg's cancel request may still be arriving
@@ -326,15 +342,21 @@ class SilentProxy:
         await asyncio.sleep(0)
 
 
+@pytest.fixture
+async def proxy() -> AsyncGenerator[SilentProxy]:
+    proxy = SilentProxy()
+    await proxy.start()
+    yield proxy
+    await close_pools()
+    await proxy.close()
+
+
 async def test_disconnect_does_not_wait_for_a_silent_server(
-    database: Database, monkeypatch: pytest.MonkeyPatch
+    database: Database, proxy: SilentProxy, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("broadcaster._backends.postgres.RELEASE_TIMEOUT", 0.5)
     monkeypatch.setenv(LIMIT_VARIABLE, "1")
-    proxy = SilentProxy()
-    parts = urlsplit(PG_URL)
-    port = await proxy.start(parts.hostname or "localhost", parts.port or 5432)
-    broadcast = Broadcast(database.url.replace(parts.netloc.split("@")[-1], f"127.0.0.1:{port}"))
+    broadcast = Broadcast(proxy.url_to(database))
     await broadcast.connect()
     proxy.silence()
     publishing = asyncio.create_task(broadcast.publish("chatroom", "lost"))
@@ -342,7 +364,61 @@ async def test_disconnect_does_not_wait_for_a_silent_server(
     await within(broadcast.disconnect())
     with pytest.raises((OSError, asyncpg.PostgresError, asyncpg.InterfaceError)):
         await within(publishing)
-    await proxy.close()
+
+
+@pytest.mark.parametrize("ending", [SilentProxy.silence, SilentProxy.failover])
+async def test_nothing_waits_long_for_a_silent_server(
+    database: Database,
+    proxy: SilentProxy,
+    monkeypatch: pytest.MonkeyPatch,
+    ending: Callable[[SilentProxy], None],
+) -> None:
+    monkeypatch.setattr("broadcaster._backends.postgres.COMMAND_TIMEOUT", 0.3)
+    async with (
+        Broadcast(proxy.url_to(database)) as broadcast,
+        broadcast.subscribe("chatroom") as subscriber,
+    ):
+        async with broadcast.subscribe("left while silent"):
+            ending(proxy)
+            leaving_at = asyncio.get_running_loop().time()
+        assert asyncio.get_running_loop().time() - leaving_at < 2
+        publishing = [broadcast.publish("chatroom", str(number)) for number in range(3)]
+        errors = await within(asyncio.gather(*publishing, return_exceptions=True))
+        assert all(
+            isinstance(error, (TimeoutError, asyncpg.InterfaceError, BroadcastDisconnected))
+            for error in errors
+        )
+        with pytest.raises(Unsubscribed):
+            await within(subscriber.get())
+
+
+async def test_a_publish_that_gets_no_answer_says_so(
+    database: Database, proxy: SilentProxy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("broadcaster._backends.postgres.COMMAND_TIMEOUT", 0.3)
+    async with Broadcast(proxy.url_to(database)) as broadcast:
+        proxy.silence()
+        with pytest.raises(TimeoutError, match=r"Postgres did not answer within 0\.3 s"):
+            await within(broadcast.publish("chatroom", "lost"))
+
+
+@pytest.mark.parametrize("publishes", [True, False])
+async def test_a_silent_connection_is_not_followed_by_a_silent_idle_one(
+    database: Database, proxy: SilentProxy, monkeypatch: pytest.MonkeyPatch, *, publishes: bool
+) -> None:
+    monkeypatch.setattr("broadcaster._backends.postgres.COMMAND_TIMEOUT", 0.3)
+    monkeypatch.setattr("broadcaster._backends.postgres.RELEASE_TIMEOUT", 0.3)
+    # asyncpg closes the idle connection in a task of its own, whose timeout nobody awaits.
+    asyncio.get_running_loop().set_exception_handler(lambda _loop, _context: None)
+    url = proxy.url_to(database)
+    async with Broadcast(url) as broadcast:
+        proxy.failover()
+        if publishes:
+            with pytest.raises(TimeoutError):
+                await within(broadcast.publish("chatroom", "lost"))
+    async with Broadcast(url) as one, Broadcast(url) as two:
+        await within(one.publish("chatroom", "hello"))
+        await within(two.publish("chatroom", "hello"))
 
 
 @pytest.mark.parametrize("turns", [1, 5, 8])

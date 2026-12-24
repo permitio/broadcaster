@@ -20,6 +20,9 @@ DEFAULT_MAX_POOL_SIZE = 10
 # One for a Broadcast that listens, one ready for another that publishes.
 MIN_POOL_SIZE = 2
 
+# Seconds to wait for the server to run one command. asyncpg then asks it to cancel the
+# command, waits as long again, and closes the connection if that goes unanswered too.
+COMMAND_TIMEOUT = 10.0
 # Seconds to wait for a publish in progress, and then for the server, when a connection
 # goes back to the pool.
 RELEASE_TIMEOUT = 10.0
@@ -181,6 +184,7 @@ class PostgresBackend(BroadcastBackend):
                     min_size=min(MIN_POOL_SIZE, self._max_pool_size),
                     max_size=self._max_pool_size,
                     init=self._init_connection,
+                    command_timeout=COMMAND_TIMEOUT,
                 )
                 shared.pool = cast("asyncpg.Pool", pool)
             return shared.pool
@@ -217,6 +221,7 @@ class PostgresBackend(BroadcastBackend):
                 "Postgres did not reset a released connection, closed it: %s",
                 type(exc).__name__,
             )
+            await self._pool.expire_connections()
 
     @contextlib.asynccontextmanager
     async def _exclusive_connection(self) -> AsyncGenerator[asyncpg.pool.PoolConnectionProxy]:
@@ -227,7 +232,14 @@ class PostgresBackend(BroadcastBackend):
         async with self._conn_lock:
             if self._conn is not conn:
                 raise asyncpg.InterfaceError("The Postgres backend was disconnected")
-            yield conn
+            try:
+                yield conn
+            except TimeoutError:
+                # The idle connections go to the same server, and may be as dead.
+                await self._pool.expire_connections()
+                raise TimeoutError(
+                    f"Postgres did not answer within {COMMAND_TIMEOUT:g} s"
+                ) from None
 
     @override
     async def subscribe(self, channel: str) -> None:
@@ -242,12 +254,14 @@ class PostgresBackend(BroadcastBackend):
             async with self._exclusive_connection() as conn:
                 await conn.remove_listener(channel, self._listener)
         except (
+            TimeoutError,
             asyncpg.InterfaceError,
             asyncpg.InternalClientError,
             asyncpg.PostgresConnectionError,
         ):
-            # A lost connection listens to nothing. asyncpg raises InternalClientError
-            # between the server's goodbye and the end of the connection.
+            # A lost connection listens to nothing, and asyncpg drops what still arrives
+            # after a timeout. It raises InternalClientError between the server's goodbye
+            # and the end of the connection.
             logger.debug("Postgres connection unavailable at unsubscribe")
 
     @override
