@@ -1,22 +1,32 @@
 # Upgrading from 0.2.7 to 0.3.0
 
-The [changelog](CHANGELOG.md) lists every version.
-The distribution name `permit-broadcaster`, import `broadcaster` and channel API stay the same.
+The distribution name `permit-broadcaster`, the import `broadcaster` and the channel API stay the
+same, and so do the channel names and messages on the broker. Instances of both versions can
+share a broker, so you can upgrade them one by one.
 
-## M01 · Python runtime
+The steps are in the order in which an application needs them. The first three can stop it from
+starting. The [changelog](CHANGELOG.md) lists every change.
 
-Version 0.3.0 requires Python 3.11 or newer. Upgrade older Python environments before
-installing it. For development, start with the version in `.python-version` and
-run `scripts/install`. Use [the contributor guide](CONTRIBUTING.md) for the locked test
-environment and build commands.
+## M01 · Python and drivers
 
-## M02 · Redis connections
+Version 0.3.0 requires Python 3.11 or newer. The extras now have minimum versions, so raise the
+pin of an older driver and regenerate your lockfile.
 
-The `redis` extra now installs the async client from `redis`. If you pinned `asyncio-redis`
-solely for Broadcaster, remove that direct dependency and regenerate your application
-lockfile. Keep `redis://` for local plaintext connections. For TLS use `rediss://` with a
-trusted certificate matching the hostname. Percent-encode usernames and passwords
-separately before inserting them into a connection URL.
+| Extra | Driver |
+| --- | --- |
+| `redis` | `redis` 8.2.0, in place of `asyncio-redis` |
+| `postgres` | `asyncpg` 0.32.0 |
+| `kafka` | `aiokafka` 0.9.0 |
+| `pulsar` | `pulsar-client` 3.9.0, which has no build for Python 3.15 yet |
+
+- If you pinned `asyncio-redis` only for Broadcaster, remove it.
+- The `pulsar` extra no longer installs `anyio`. Add it to your own dependencies if you import it.
+- The `test` extra is gone. Add `pytest`, `pytest-asyncio` and `pytest-timeout` to your own
+  development dependencies if you installed them with it.
+
+## M02 · URLs and settings
+
+`Broadcast(url)` checks the URL and the settings, and raises `ValueError` for what it cannot use.
 
 Check that Redis accepts every part of your URL.
 
@@ -26,55 +36,78 @@ Check that Redis accepts every part of your URL.
 - The path is the database number, and that database must exist.
 - `rediss://` needs a port that speaks TLS, and checks the certificate. Use `redis://` for a
   port without TLS.
-- Anything else, such as an unknown query option, raises `ValueError`.
+- Of the query options, only the [TLS options](README.md#redis) of `rediss://` are accepted.
 
-`connect()` raises an error when it cannot reach Redis. Version 0.2.7 kept trying until Redis
-answered, so an application that may start before Redis now has to try again itself. Errors
-from Redis are those of `redis.exceptions`, no longer of `asyncio_redis.exceptions`.
+For the other backends, check these.
 
-Treat the end of a Redis subscription as a possible delivery gap. After a disconnect,
-exit the existing connection context, connect again, resubscribe and refresh your state.
-Test a broker restart to confirm your application can recover.
+- PostgreSQL: percent-encode `/`, `?`, `#` and `@` in the username and the password.
+  `BROADCASTER_PG_MAX_POOL_SIZE` must be a positive integer.
+- Kafka: set `KAFKA_PLAIN_USERNAME` and `KAFKA_PLAIN_PASSWORD`. A URL with credentials is refused.
+  With `SSL` or `SASL_SSL`, the files that the `KAFKA_SSL_` variables name must be readable.
 
-## M03 · PostgreSQL pool size
+## M03 · Connecting
 
-`BROADCASTER_PG_MAX_POOL_SIZE` still defaults to 10. The pool now opens 2 connections
-instead of 10, or 1 with a limit of 1, and each event loop has a pool of its own. A value
-that is not a positive integer raises `ValueError`. Allow one connection per open `Broadcast`
-instance using the same PostgreSQL URL. The [keepalive options](README.md#postgresql)
-remain available.
+- Call `connect()`, or enter `async with`, before `subscribe()` and `publish()`. Until then both
+  raise `BroadcastDisconnected`. With `memory://`, version 0.2.7 accepted a `subscribe()` before it.
+- Retry `connect()` if your application can start before Redis. It raises an error when it cannot
+  reach Redis, where 0.2.7 kept trying until Redis answered.
+- Use one `Broadcast` for each event loop. A connected one raises `RuntimeError` when it is used
+  from another loop that is open.
+- Expect `BroadcastDisconnected` from a `connect()` that a `disconnect()` overtakes.
+- `connect()` on a connected `Broadcast` and `disconnect()` on one that is not connected do nothing.
 
-## M04 · Local development
+A PostgreSQL pool opens 2 connections instead of 10, or 1 with a limit of 1, and each event loop
+has a pool of its own. The limit still defaults to 10. Allow one connection for each open
+`Broadcast` with the same URL.
 
-Use `scripts/install` for the library and example. It reads `pyproject.toml` and `uv.lock`.
-Replace local commands that read `requirements.txt` or run `setup.py` with the commands
-in [CONTRIBUTING.md](CONTRIBUTING.md). Run `scripts/test` and the tests for each broker
-your application uses.
+## M04 · Interrupted subscriptions
 
-## M05 · Interrupted subscriptions
+When a backend fails, `get()` and `async for` now raise `BroadcastDisconnected`. A closed
+connection still ends `async for` and raises `Unsubscribed` from `get()`. Handle both: connect
+again, subscribe again and refresh your state, because messages were missed meanwhile.
+[The README example](README.md#handle-an-interrupted-subscription) shows how. Restart your
+broker once to confirm that your application recovers.
 
-When a backend fails, subscribers no longer wait forever. `get()` and `async for` raise
-`BroadcastDisconnected`, and so do `subscribe()` and `publish()` afterwards. A closed
-connection still ends `async for` and raises `Unsubscribed` from `get()`. Handle both by
-connecting and subscribing again, as in
-[the README example](README.md#handle-an-interrupted-subscription). `BroadcastDisconnected`
-is a `ConnectionError`, so an `except OSError` handles it.
+`disconnect()` now ends the subscribers that still wait. It does not raise the error that ended
+them earlier, so handle that error where you read the messages.
 
-`disconnect()` now ends the subscribers that still wait, and does not raise the error that
-ended them earlier. Calling `connect()` on a connected `Broadcast` and `disconnect()` on one
-that is not connected do nothing.
+## M05 · Errors and time limits
 
-Call `connect()` first. Before it, `subscribe()` and `publish()` raise `BroadcastDisconnected`
-with every backend. With `memory://`, version 0.2.7 accepted a `subscribe()` before it.
+`BroadcastDisconnected` is a `ConnectionError`, so an `except OSError` handles it. Most errors of
+the drivers are not, and [the README](README.md#handle-an-interrupted-subscription) names their
+base classes. Those of Redis are in `redis.exceptions`, no longer in `asyncio_redis.exceptions`.
 
-## M06 · Kafka credentials
+- `publish()` raises `BroadcastDisconnected` once a `Broadcast` that had subscribers stopped
+  receiving. When a `publish()` fails because the connection was lost or disconnected, the
+  driver's error is the `__cause__`.
+- With Redis and PostgreSQL, `subscribe()` and `publish()` give up after 10 seconds without an
+  answer. They raise `redis.exceptions.TimeoutError` and `TimeoutError`.
+- With Redis, a `publish()` whose open connection breaks before Redis answers sends the message
+  again on a new one. A subscriber can then get it twice, so make handling a message twice
+  harmless.
+- With Kafka, `subscribe()` returns once the topic is assigned. It fails after 40 seconds for a
+  topic that does not exist and cannot be created, so create the topic first. A channel that is
+  not a valid topic name raises `ValueError`.
 
-`Broadcast` refuses a Kafka URL with credentials in it. Set `KAFKA_PLAIN_USERNAME` and
-`KAFKA_PLAIN_PASSWORD` instead. `subscribe()` now waits until Kafka has assigned the topic,
-and fails after 40 seconds for a topic that does not exist and cannot be created.
+## M06 · Type checking
+
+`publish()` now annotates its message as `str`, where 0.2.7 had `Any`. The annotation changes
+nothing at runtime, but a type checker reports calls that pass something else. Convert the
+message to text first, for example with `json.dumps()`.
 
 ## M07 · Custom backends
 
-A subclass of `BroadcastBackend` must implement all of its methods. `next_published()` returns
-`None` when its connection is closed and raises when the backend failed. `disconnect()` is
-also called after `connect()` failed.
+A subclass of `BroadcastBackend` must implement all of its methods.
+
+- `next_published()` returns `None` when its connection is closed and raises when the backend
+  failed.
+- `disconnect()` is also called after a `connect()` that failed.
+- `unsubscribe()` is also called after a `subscribe()` that failed or was cancelled.
+
+The private attributes `_subscribers` and `_listener_task` of `Broadcast` are gone.
+
+## M08 · Local development
+
+For a checkout, use the Python version in `.python-version` and run `scripts/install`. It reads
+`pyproject.toml` and `uv.lock`. Replace local commands that read `requirements.txt` or run
+`setup.py` with the commands in [CONTRIBUTING.md](CONTRIBUTING.md).
