@@ -76,9 +76,30 @@ and pass connection settings to the application at runtime. Avoid logging broker
 
 ### Redis
 
-Use `rediss://cache.example.org:6379` for TLS with certificate and hostname verification.
-Redis ACL users can supply both username and password in the URL. Percent-encode each
-component separately. The default port is 6379 for both schemes.
+```text
+redis://user:password@cache.example.org:6379/0
+rediss://user:password@cache.example.org:6379/0?ssl_ca_certs=/etc/ssl/redis-ca.pem
+```
+
+Use `rediss://` for TLS with certificate and hostname verification. Redis ACL users can
+supply both username and password in the URL. Leave the username out
+(`redis://:password@host`) for the default user. Percent-encode each component separately.
+The default port is 6379 for both schemes.
+
+The database number is selected on connect, but Redis Pub/Sub ignores it. A channel is
+shared by all databases of a server, so give applications that share a server different
+channel names.
+
+A `rediss://` URL accepts these options, named as in redis-py.
+
+| Option | Value |
+| --- | --- |
+| `ssl_ca_certs` | File with the certificate authorities to trust |
+| `ssl_certfile`, `ssl_keyfile` | Client certificate and its key |
+| `ssl_cert_reqs` | `required` (default), `optional`, or `none` for no verification |
+| `ssl_check_hostname` | `false` to accept a certificate for another hostname |
+
+`Broadcast(url)` raises `ValueError` for anything else in the URL.
 
 `subscribe()` returns once Redis has confirmed it. When the subscriber connection is lost,
 every subscriber ends. TCP keepalive (30 seconds idle, 10 between probes, 3 probes) and a

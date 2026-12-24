@@ -1,10 +1,11 @@
 import asyncio
 import logging
+import re
 from collections import deque
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from redis.asyncio import Connection, SSLConnection
 from redis.exceptions import ConnectionError as RedisConnectionError
@@ -28,6 +29,87 @@ KEEPALIVE_IDLE_SECONDS = 30
 KEEPALIVE_INTERVAL_SECONDS = 10
 KEEPALIVE_PROBES = 3
 
+TLS_OPTIONS = (
+    "ssl_ca_certs",
+    "ssl_cert_reqs",
+    "ssl_certfile",
+    "ssl_check_hostname",
+    "ssl_keyfile",
+)
+CERT_REQS = ("none", "optional", "required")
+BOOLEANS = {"true": True, "yes": True, "1": True, "false": False, "no": False, "0": False}
+
+
+def connection_options(url: str) -> dict[str, Any]:
+    """Return the redis-py connection options for a ``redis://`` or ``rediss://`` URL.
+
+    The user name and the password are percent-decoded.
+
+    Raises:
+        ValueError: A part of the URL cannot be honoured. The message never holds the
+            password, nor text that is part of one when a character in it splits the URL.
+    """
+    parts = urlsplit(url)
+    if "@" in parts.path + parts.query + parts.fragment:
+        raise ValueError(
+            "The Redis URL has an '@' after its host. Percent-encode the characters '/', '?', "
+            "'#' and '@' in the user name, the password and the options"
+        )
+    if parts.fragment:
+        raise ValueError("The Redis URL has a fragment ('#'), which means nothing to Redis")
+    try:
+        port = parts.port
+    except ValueError:
+        # Not chained: the original error quotes a part of the URL.
+        raise ValueError("The port in the Redis URL is not a number from 0 to 65535") from None
+    if not re.fullmatch(r"/?|/[0-9]+", parts.path):
+        raise ValueError("The path of the Redis URL is not a database number, such as /1")
+    options: dict[str, Any] = {
+        "host": parts.hostname or "localhost",
+        "port": port or 6379,
+        "username": unquote(parts.username or "") or None,
+        "password": unquote(parts.password or "") or None,
+        "db": int(parts.path[1:] or 0),
+    }
+    query = dict(parse_qsl(parts.query, keep_blank_values=True))
+    for name, value in query.items():
+        if name not in TLS_OPTIONS:
+            accepted = ", ".join(TLS_OPTIONS)
+            raise ValueError(f"The Redis URL option {name!r} is not one of: {accepted}")
+        if not value:
+            raise ValueError(f"The Redis URL option {name!r} has no value")
+    if parts.scheme == "rediss":
+        options.update(_tls_options(query))
+    elif query:
+        raise ValueError("The Redis URL has TLS options, which need the rediss:// scheme")
+    return options
+
+
+def _tls_options(query: dict[str, str]) -> dict[str, Any]:
+    cert_reqs = query.get("ssl_cert_reqs", "required")
+    if cert_reqs not in CERT_REQS:
+        raise ValueError(f"ssl_cert_reqs in the Redis URL is not one of: {', '.join(CERT_REQS)}")
+    check_hostname = BOOLEANS.get(query.get("ssl_check_hostname", str(cert_reqs != "none")).lower())
+    if check_hostname is None:
+        raise ValueError("ssl_check_hostname in the Redis URL is neither true nor false")
+    if check_hostname and cert_reqs == "none":
+        raise ValueError(
+            "ssl_check_hostname=true in the Redis URL needs a certificate that is verified, "
+            "and ssl_cert_reqs=none turns that off"
+        )
+    if "ssl_keyfile" in query and "ssl_certfile" not in query:
+        raise ValueError("ssl_keyfile in the Redis URL needs ssl_certfile")
+    options: dict[str, Any] = {
+        **query,
+        "ssl_cert_reqs": cert_reqs,
+        "ssl_check_hostname": check_hostname,
+    }
+    try:
+        SSLConnection(**options).ssl_context.get()
+    except (OSError, ValueError) as error:
+        raise ValueError(f"The TLS options in the Redis URL cannot be used: {error}") from error
+    return options
+
 
 class RedisBackend(BroadcastBackend):
     """Redis PUB/SUB, on one connection that publishes and one that subscribes.
@@ -39,16 +121,8 @@ class RedisBackend(BroadcastBackend):
     """
 
     def __init__(self, url: str) -> None:
-        parts = urlsplit(url)
-        self._options: dict[str, Any] = {
-            "host": parts.hostname or "localhost",
-            "port": parts.port or 6379,
-            "username": unquote(parts.username or "") or None,
-            "password": unquote(parts.password or "") or None,
-        }
-        if parts.scheme == "rediss":
-            self._options["ssl_check_hostname"] = True
-        self._connection_class = SSLConnection if parts.scheme == "rediss" else Connection
+        self._options = connection_options(url)
+        self._connection_class = SSLConnection if urlsplit(url).scheme == "rediss" else Connection
         self._publisher: _Publisher | None = None
         self._subscriber: _Subscriber | None = None
 
