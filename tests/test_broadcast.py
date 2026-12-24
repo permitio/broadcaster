@@ -2,6 +2,7 @@ import logging
 import os
 from uuid import uuid4
 
+import asyncpg
 import pytest
 
 from broadcaster import Broadcast, Event
@@ -99,3 +100,20 @@ async def test_kafka() -> None:
             assert await second.get() == Event(other, "another topic")
         await broadcast.publish(channel, "still subscribed")
         assert await subscriber.get() == Event(channel, "still subscribed")
+
+
+@pytest.mark.integration
+@pytest.mark.postgres
+async def test_postgres_loss_during_unsubscribe(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def lose_connection(connection: asyncpg.Connection, *_args: object) -> None:
+        connection.terminate()
+        raise asyncpg.ConnectionDoesNotExistError("lost connection during UNLISTEN")
+
+    url = os.getenv(
+        "BROADCASTER_POSTGRES_URL", "postgres://postgres:postgres@localhost:5432/broadcaster"
+    )
+    async with Broadcast(url) as broadcast:
+        monkeypatch.setattr(asyncpg.Connection, "remove_listener", lose_connection)
+        with pytest.raises(RuntimeError, match="application error"):
+            async with broadcast.subscribe("chatroom"):
+                raise RuntimeError("application error")

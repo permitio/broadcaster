@@ -161,8 +161,8 @@ class PostgresBackend(BroadcastBackend):
     async def unsubscribe(self, channel: str) -> None:
         try:
             await self._conn.remove_listener(channel, self._listener)
-        except asyncpg.InterfaceError:
-            logger.debug("Postgres connection already released at unsubscribe")
+        except (asyncpg.InterfaceError, asyncpg.PostgresConnectionError):
+            logger.debug("Postgres connection unavailable at unsubscribe")
 
     @override
     async def publish(self, channel: str, message: str) -> None:

@@ -64,3 +64,22 @@ async def test_redis_connection_loss_ends_all_subscriptions() -> None:
             with pytest.raises(Unsubscribed):
                 async with broadcast.subscribe("lost"):
                     pytest.fail("Subscription unexpectedly succeeded after socket loss")
+
+
+@pytest.mark.integration
+@pytest.mark.redis
+async def test_redis_loss_during_unsubscribe(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def lose_connection(client: PubSub, *_channels: str) -> None:
+        assert client.connection is not None
+        await client.connection.disconnect(nowait=True)
+        raise RedisConnectionError("lost connection during UNSUBSCRIBE")
+
+    url = os.getenv("BROADCASTER_REDIS_URL", "redis://localhost:6379")
+    async with Broadcast(url) as broadcast, broadcast.subscribe("other") as other:
+        monkeypatch.setattr(PubSub, "unsubscribe", lose_connection)
+        with pytest.raises(RuntimeError, match="application error"):
+            async with broadcast.subscribe("chatroom"):
+                raise RuntimeError("application error")
+        async with asyncio.timeout(5):
+            with pytest.raises(Unsubscribed):
+                await other.get()

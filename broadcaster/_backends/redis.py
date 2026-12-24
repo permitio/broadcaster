@@ -84,8 +84,15 @@ class RedisBackend(BroadcastBackend):
 
     @override
     async def unsubscribe(self, channel: str) -> None:
-        if not self._lost:
+        if self._lost:
+            return
+        try:
             await self._subscriber.unsubscribe(channel)
+        except (RedisConnectionError, RedisTimeoutError):
+            # A lost socket already removed the subscription. Let the listener end
+            # the remaining subscriptions without masking an application exception.
+            self._lost = True
+            logger.debug("Redis connection lost during unsubscribe")
 
     @override
     async def publish(self, channel: str, message: str) -> None:
