@@ -40,7 +40,6 @@ kafka = ["aiokafka>=0.9.0,<1"]
 postgres = ["asyncpg>=0.32.0,<1"] # Older ones wait for the cancel request of a silent server.
 pulsar = ["pulsar-client>=3.9.0,<4"]
 redis = ["redis>=8.2.0,<9"] # Older ones fail to publish on a connection that timed out.
-test = ["pytest>=9.2.0,<10", "pytest-asyncio>=1.5.0,<2", "pytest-timeout>=2.4.0,<3"]
 
 [dependency-groups]
 dev = [

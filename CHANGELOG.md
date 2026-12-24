@@ -9,6 +9,7 @@ See the [upgrade guide](MIGRATION.md) for what to check before you upgrade.
 - Require Python 3.11 or newer.
 - Require aiokafka 0.9.0, asyncpg 0.32.0, pulsar-client 3.9.0 and redis 8.2.0 or newer in the
   extras. The `pulsar` extra no longer installs `anyio`.
+- Remove the `test` extra. The test tools are in the `dev` dependency group of a checkout.
 - End every subscriber when the backend stops delivering events. A backend failure raises the
   new `BroadcastDisconnected`, a `ConnectionError`. `connect()` can be called again after it.
 - Release the backend on every `disconnect()`, also after a failed or cancelled `connect()`,

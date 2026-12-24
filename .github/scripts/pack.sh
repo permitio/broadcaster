@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-uv export --locked --all-extras --no-extra test --no-dev --format cyclonedx1.5 \
+uv export --locked --all-extras --no-dev --format cyclonedx1.5 \
   -o sbom.cdx.json --quiet
 jq -e '[.components[].name] | index("redis") and (index("pytest") | not)' sbom.cdx.json
 sha256sum dist/*.whl dist/*.tar.gz sbom.cdx.json >SHA256SUMS

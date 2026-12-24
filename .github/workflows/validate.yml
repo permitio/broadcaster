@@ -100,7 +100,7 @@ jobs:
         if: matrix.python == '3.15'
         run: >-
           .github/scripts/ci-run.sh uv sync --locked
-          --extra redis --extra kafka --extra postgres --extra test
+          --extra redis --extra kafka --extra postgres
       - name: Replace the drivers with the oldest supported ones
         if: matrix.resolution == 'lowest-direct'
         run: >-
