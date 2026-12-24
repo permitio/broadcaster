@@ -44,11 +44,12 @@ BOOLEANS = {"true": True, "yes": True, "1": True, "false": False, "no": False, "
 
 def driver_info() -> DriverInfo:
     """Return the names and versions that Redis shows for a connection in CLIENT LIST."""
+    name = "permit-broadcaster"
     try:
-        version = metadata.version("permit-broadcaster")
-    except metadata.PackageNotFoundError:
-        version = "unknown"
-    return DriverInfo().add_upstream_driver("permit-broadcaster", version)
+        return DriverInfo().add_upstream_driver(name, metadata.version(name))
+    except (metadata.PackageNotFoundError, ValueError):
+        # Not installed as a package, or a version that Redis does not take in a name.
+        return DriverInfo().add_upstream_driver(name, "unknown")
 
 
 DRIVER_INFO = driver_info()

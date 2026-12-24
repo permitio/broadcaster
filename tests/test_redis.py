@@ -487,8 +487,10 @@ async def test_client_list_names_this_library(server: RedisServer) -> None:
             assert len([client for client in clients if name in client.split()]) == 1
 
 
-async def test_user_that_may_not_set_client_info(server: RedisServer) -> None:
-    server.cli("ACL", "SETUSER", "app", "on", ">pw", "&*", "+@all", "-client|setinfo")
+@pytest.mark.parametrize("denied", ["-client|setinfo", "-client"])
+async def test_user_that_may_not_set_client_info(server: RedisServer, denied: str) -> None:
+    server.cli("ACL", "SETUSER", "app", "on", ">pw", "&*", "+@all", denied)
+    server.cli("ACL", "LOG", "RESET")
     try:
         await _assert_works(f"redis://app:pw@localhost:{server.port}")
         assert "client|setinfo" in server.cli("ACL", "LOG")
@@ -501,13 +503,15 @@ async def test_server_without_the_client_command() -> None:
         await _assert_works(server.url)
 
 
-def test_driver_info_without_package_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_driver_info_without_a_usable_version(monkeypatch: pytest.MonkeyPatch) -> None:
     def not_installed(name: str) -> str:
         raise metadata.PackageNotFoundError(name)
 
-    monkeypatch.setattr(metadata, "version", not_installed)
-    name = redis_backend.driver_info().formatted_name
-    assert name == "redis-py(permit-broadcaster_vunknown)"
+    # A Redis client name takes neither spaces nor parentheses.
+    for version in (not_installed, lambda _: "0.3.0 (patched)"):
+        monkeypatch.setattr(metadata, "version", version)
+        name = redis_backend.driver_info().formatted_name
+        assert name == "redis-py(permit-broadcaster_vunknown)"
 
 
 async def test_connections_have_tcp_keepalive(server: RedisServer) -> None:
