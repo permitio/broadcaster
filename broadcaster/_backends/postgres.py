@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import re
 import socket
 from collections.abc import AsyncGenerator
 from typing import ClassVar, cast
@@ -59,6 +60,24 @@ DEFAULT_KEEPALIVE: dict[str, int] = {
     "keepalives_interval": 10,
     "keepalives_count": 3,
 }
+
+
+HOST_AND_PORT = re.compile(r"(\[[^\]]*\]|[^:]*)(:[0-9]*)?")
+
+
+def _check_authority(url: str) -> None:
+    """Refuse a URL whose host or port is not valid."""
+    parts = urlsplit(url)
+    credentials, _, hosts = parts.netloc.rpartition("@")
+    if (
+        "@" in credentials
+        or "@" in parts.fragment
+        or not all(HOST_AND_PORT.fullmatch(host) for host in hosts.split(","))
+    ):
+        raise ValueError(
+            "The host or port in the Postgres URL is not valid. Percent-encode the characters "
+            "'/', '?', '#' and '@' in the user name and the password"
+        )
 
 
 def split_keepalive_options(url: str) -> tuple[str, dict[str, int]]:
@@ -154,6 +173,7 @@ class PostgresBackend(BroadcastBackend):
     _pools: ClassVar[dict[tuple[asyncio.AbstractEventLoop, str], _SharedPool]] = {}
 
     def __init__(self, url: str) -> None:
+        _check_authority(url)
         self._url = url
         self._dsn, self._keepalive = split_keepalive_options(url)
         self._max_pool_size = _max_pool_size()

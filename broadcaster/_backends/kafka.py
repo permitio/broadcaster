@@ -35,10 +35,10 @@ class KafkaBackend(BroadcastBackend):
     """Consume UTF-8 messages from subscribed Kafka topics."""
 
     def __init__(self, url: str) -> None:
-        parsed_url = urlparse(url).netloc
-        if "@" in parsed_url:
+        # Credentials belong in the environment variables, wherever the '@' is.
+        if "@" in url:
             raise ValueError("Use KAFKA_PLAIN_USERNAME and KAFKA_PLAIN_PASSWORD for credentials")
-        self._servers = parsed_url.split(",")
+        self._servers = urlparse(url).netloc.split(",")
         self._clients: list[AIOKafkaProducer | AIOKafkaConsumer] = []
         self._channels: set[str] = set()
         # The offset after the last message read from each partition.

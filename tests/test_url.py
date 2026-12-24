@@ -16,7 +16,14 @@ needs_pulsar = [pytest.mark.integration, pytest.mark.pulsar]
     [
         "redis://alice:hunter\u21002@localhost",
         "postgres://alice:hunter2@[localhost/db",
+        "postgres://alice:hunter#2@localhost/db",
+        "postgres://alice:hunter/2@localhost/db",
+        "postgres://alice:hunter?2@localhost/db",
+        "postgres://alice:12#hunter@localhost/db",
+        "postgres://alice:hunter@2@localhost/db",
+        "postgres://alice:hunter2@one:5432,two:port/db",
         pytest.param("pulsar://alice:hunter/2@localhost", marks=needs_pulsar),
+        pytest.param("pulsar://alice:12/hunter@localhost", marks=needs_pulsar),
         pytest.param("pulsar://alice:hunter2@localhost:99999", marks=needs_pulsar),
     ],
 )
@@ -27,6 +34,30 @@ def test_an_invalid_url_is_refused_without_repeating_it(url: str) -> None:
     assert raised.value.__context__ is None
     assert "alice" not in str(raised.value)
     assert "hunter" not in str(raised.value)
+
+
+@pytest.mark.parametrize("password", ["hunter2", "hunter#2", "hunter/2", "hunter?2", "12/hunter"])
+def test_credentials_in_a_kafka_url_are_refused(password: str) -> None:
+    with pytest.raises(ValueError, match="KAFKA_PLAIN_PASSWORD") as raised:
+        Broadcast(f"kafka://alice:{password}@localhost:9092")
+    assert "alice" not in str(raised.value)
+    assert "hunter" not in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "postgres://",
+        "postgres:///db?host=/tmp&user=alice@tenant",
+        "postgres://alice%40tenant:p%23%2F%3F%40@localhost/db@tenant?application_name=a@b",
+        "postgresql://alice:hunter2@one:5432,two:5433,three/db#fragment",
+        "postgres://[::1]:5432/db",
+        "postgres://%2Ftmp%2Fsockets:5432/db",
+        "kafka://one:9092,two:9092/",
+    ],
+)
+def test_an_unusual_but_valid_url_is_accepted(url: str) -> None:
+    Broadcast(url)
 
 
 @pytest.mark.parametrize(
