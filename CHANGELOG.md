@@ -7,7 +7,7 @@ This history covers the [Permit.io distribution](https://pypi.org/project/permit
 See the [upgrade guide](MIGRATION.md) for what to check before you upgrade.
 
 - Require Python 3.11 or newer.
-- Require aiokafka 0.9.0, asyncpg 0.30.0, pulsar-client 3.9.0 and redis 8.2.0 or newer in the
+- Require aiokafka 0.9.0, asyncpg 0.32.0, pulsar-client 3.9.0 and redis 8.2.0 or newer in the
   extras. The `pulsar` extra no longer installs `anyio`.
 - End every subscriber when the backend stops delivering events. A backend failure raises the
   new `BroadcastDisconnected`, a `ConnectionError`. `connect()` can be called again after it.
