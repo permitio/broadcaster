@@ -168,8 +168,9 @@ and fails after 30 seconds if there is no answer.
 
 ## Handle an interrupted subscription
 
-A `Broadcast` does not reconnect by itself. When it stops receiving events, every
-subscriber gets its queued events first and then ends.
+The Kafka and Pulsar clients reconnect by themselves, and subscribers wait until they do.
+Redis and PostgreSQL subscriptions end when their connection is lost. Whenever a `Broadcast`
+stops receiving events, every subscriber gets its queued events first and then ends.
 
 - The broker connection closed. `async for` finishes and `get()` raises `Unsubscribed`.
 - The backend failed. Both raise `BroadcastDisconnected` with the backend's error as its
@@ -184,6 +185,8 @@ state from its source of truth. Broadcaster does not replay events missed during
 import asyncio
 import sys
 
+import asyncpg
+
 from broadcaster import Broadcast
 
 URL = "postgres://localhost:5432/broadcaster"
@@ -196,14 +199,24 @@ async def listen() -> None:
             async with Broadcast(URL) as bus, bus.subscribe("orders") as inbox:
                 async for event in inbox:
                     sys.stdout.write(f"{event.message}\n")
-        except OSError as error:  # BroadcastDisconnected is a ConnectionError.
+        except (OSError, asyncpg.PostgresError, asyncpg.InterfaceError) as error:
             sys.stderr.write(f"Disconnected: {error!r}\n")
         await asyncio.sleep(1)
 ```
 
-`connect()` raises the errors of the broker's driver, and not all of them are `OSError`s.
-Those of redis-py are not, for example. `disconnect()` ends every subscriber and releases
-the backend. It does not raise the error that ended the subscribers a second time.
+`BroadcastDisconnected` is a `ConnectionError`, and so an `OSError`. `connect()`,
+`subscribe()` and `publish()` also raise the errors of the broker's driver, most of which
+are not. Catch the base class of your driver too.
+
+| Backend | Driver errors |
+| --- | --- |
+| Redis | `redis.exceptions.RedisError` |
+| PostgreSQL | `asyncpg.PostgresError`, `asyncpg.InterfaceError` |
+| Kafka | `aiokafka.errors.KafkaError` |
+| Pulsar | `pulsar.PulsarException` |
+
+`disconnect()` ends every subscriber and releases the backend. It does not raise the error
+that ended the subscribers a second time.
 
 ## Project information
 
