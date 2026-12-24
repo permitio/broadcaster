@@ -196,8 +196,8 @@ Messages of a partitioned topic are in order within a partition only.
 
 After a lost connection the reader goes on where it was, and a message can arrive twice. With a
 partitioned or a `non-persistent://` topic, messages published meanwhile can be missing. They
-can also be missing after a long interruption, because Pulsar may delete what no subscription
-needs. Set a retention policy on the namespace to keep messages longer.
+can also be missing after an interruption of a few minutes, because Pulsar may delete what no
+subscription needs. Set a retention policy on the namespace to keep messages longer.
 
 The backend connects without TLS or authentication, and uses only the host and port of the
 URL. Credentials, a query or a fragment in it raise `ValueError`. `connect()` does not contact
@@ -221,8 +221,9 @@ while messages:
 ```
 
 The messages arrive in their order, each as an event of its own. A call sends at most 1,000
-messages and 1 MiB. A message that the broker cannot take ends a call before it. Once it is the
-first one, `publish_some()` raises the error that `publish()` raises for it.
+messages and 1 MiB, and a larger message alone. A message that the broker cannot take ends a
+call before it. Once it is the first one, `publish_some()` raises the error that `publish()`
+raises for it.
 
 An error means that no message is known to be sent. After a lost connection, a timeout or a
 cancelled call, some may have been sent, and sending them again can deliver them twice.
