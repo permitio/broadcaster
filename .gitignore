@@ -31,9 +31,8 @@ htmlcov/
 credentials*
 .aws/credentials
 
-# Workflow tests and generated previews
+# Workflow tools
 node_modules/
-slack-previews/
 
 # Editors and OS files
 .DS_Store
