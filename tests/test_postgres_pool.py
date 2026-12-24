@@ -4,8 +4,10 @@ import asyncio
 import functools
 import gc
 import os
+import socket
 import threading
 from collections.abc import AsyncGenerator
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import asyncpg
@@ -13,6 +15,7 @@ import pytest
 
 from broadcaster import Broadcast
 from broadcaster._backends.postgres import PostgresBackend
+from broadcaster._base import BroadcastDisconnected, Unsubscribed
 from tests.helpers import receive, within
 
 pytestmark = [pytest.mark.integration, pytest.mark.postgres]
@@ -39,6 +42,19 @@ class Database:
         )
         assert isinstance(count, int)
         return count
+
+    async def kill_connections(self) -> None:
+        await self._admin.fetch(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1",
+            self._application,
+        )
+
+    async def wait_for_connection_count(self, expected: int) -> None:
+        for _ in range(100):
+            if await self.connection_count() == expected:
+                return
+            await asyncio.sleep(0.05)
+        assert await self.connection_count() == expected
 
 
 def port_of(server: asyncio.Server) -> int:
@@ -156,6 +172,24 @@ async def test_leaving_a_channel_while_publishing_stops_listening_to_it(database
         assert [row[0] for row in listening] == ["stays"]
 
 
+async def test_disconnect_during_a_burst_of_publishes(database: Database) -> None:
+    broadcast = Broadcast(database.url)
+    await broadcast.connect()
+    publishing = asyncio.gather(
+        *(broadcast.publish("chatroom", str(number)) for number in range(20)),
+        return_exceptions=True,
+    )
+    await asyncio.sleep(0)
+    await broadcast.disconnect()
+    errors = [error for error in await publishing if error is not None]
+    assert errors
+    assert all(
+        isinstance(error, (asyncpg.InterfaceError, asyncpg.PostgresError)) for error in errors
+    )
+    # The interrupted connection is replaced, not handed to the next Broadcast.
+    assert await _round_trip(database.url) == ["hello"]
+
+
 # --- pools and event loops ---------------------------------------------------------
 
 
@@ -217,3 +251,171 @@ async def test_a_server_that_never_answers_does_not_block_other_urls(database: D
         server.close()
         await within(hung_up.wait())
         await asyncio.sleep(0)
+
+
+# --- lost connections ----------------------------------------------------------------
+
+
+async def test_a_killed_connection_ends_the_subscriber_and_frees_its_place(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(LIMIT_VARIABLE, "1")
+    async with (
+        Broadcast(database.url) as broadcast,
+        broadcast.subscribe("chatroom") as subscriber,
+    ):
+        await database.kill_connections()
+        with pytest.raises(Unsubscribed):
+            await within(subscriber.get())
+    assert await within(_round_trip(database.url)) == ["hello"]
+
+
+class SilentProxy:
+    """Forwards to Postgres until ``silence()``, then swallows everything."""
+
+    def __init__(self) -> None:
+        self._silent = False
+        self._server: asyncio.Server
+        self._handlers: set[asyncio.Task[None]] = set()
+
+    async def start(self, host: str, port: int) -> int:
+        async def forward(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            while data := await reader.read(65536):
+                if not self._silent:
+                    writer.write(data)
+
+        def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            if self._silent:
+                writer.transport.abort()
+            else:
+                self._handlers.add(asyncio.create_task(handle(reader, writer)))
+
+        async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            pg_reader, pg_writer = await asyncio.open_connection(host, port)
+            try:
+                await asyncio.gather(forward(reader, pg_writer), forward(pg_reader, writer))
+            finally:
+                pg_writer.transport.abort()
+                writer.transport.abort()
+
+        self._server = await asyncio.start_server(serve, "127.0.0.1", 0)
+        return port_of(self._server)
+
+    def silence(self) -> None:
+        self._silent = True
+
+    async def close(self) -> None:
+        await asyncio.sleep(0.1)  # asyncpg's cancel request may still be arriving
+        self._server.close()
+        for handler in self._handlers:
+            handler.cancel()
+        await asyncio.gather(*self._handlers, return_exceptions=True)
+        await asyncio.sleep(0)
+
+
+async def test_disconnect_does_not_wait_for_a_silent_server(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("broadcaster._backends.postgres.RELEASE_TIMEOUT", 0.5)
+    monkeypatch.setenv(LIMIT_VARIABLE, "1")
+    proxy = SilentProxy()
+    parts = urlsplit(PG_URL)
+    port = await proxy.start(parts.hostname or "localhost", parts.port or 5432)
+    broadcast = Broadcast(database.url.replace(parts.netloc.split("@")[-1], f"127.0.0.1:{port}"))
+    await broadcast.connect()
+    proxy.silence()
+    await within(broadcast.disconnect())
+    await proxy.close()
+
+
+async def test_disconnect_without_a_connection_does_nothing(database: Database) -> None:
+    backend = PostgresBackend(database.url)
+    await backend.disconnect()
+    await backend.connect()
+    await backend.disconnect()
+    await backend.disconnect()
+    await database.wait_for_connection_count(2)
+
+
+# --- what Broadcast expects of the backend ------------------------------------------
+
+
+async def test_a_failed_connect_tries_the_server_once_and_can_be_retried(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    attempts: list[object] = []
+    create_pool = asyncpg.create_pool
+
+    def counted_create_pool(dsn: str, **options: object) -> object:
+        attempts.append(dsn)
+        return create_pool(dsn, **options)
+
+    monkeypatch.setattr(asyncpg, "create_pool", counted_create_pool)
+    with socket.socket() as unused:
+        unused.bind(("127.0.0.1", 0))
+        port = unused.getsockname()[1]
+    broadcast = Broadcast(f"postgres://user@127.0.0.1:{port}/db")
+    for expected_attempts in (1, 2):
+        with pytest.raises(ConnectionRefusedError):
+            await broadcast.connect()
+        await broadcast.disconnect()
+        assert len(attempts) == expected_attempts
+    assert not caplog.records
+
+
+async def test_a_cancelled_connect_gives_up_its_place(
+    database: Database, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv(LIMIT_VARIABLE, "1")
+    async with Broadcast(database.url):
+        waiting = asyncio.create_task(Broadcast(database.url).connect())
+        await asyncio.sleep(0.1)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+    assert await within(_round_trip(database.url)) == ["hello"]
+    assert not caplog.records
+
+
+async def test_disconnect_releases_to_the_pool_the_connection_came_from(database: Database) -> None:
+    backend = PostgresBackend(database.url)
+    await backend.connect()
+    ((_, shared),) = PostgresBackend._pools.items()
+    PostgresBackend._pools.clear()
+    assert shared.pool is not None
+    try:
+        assert shared.pool.get_idle_size() == 1
+        await backend.disconnect()
+        assert shared.pool.get_idle_size() == 2
+        assert not PostgresBackend._pools
+    finally:
+        shared.pool.terminate()
+        await asyncio.sleep(0)
+
+
+async def test_next_published_ends_with_a_connection_that_never_subscribed(
+    database: Database,
+) -> None:
+    backend = PostgresBackend(database.url)
+    await backend.connect()
+    next_published = asyncio.create_task(backend.next_published())
+    await asyncio.sleep(0)
+    await database.kill_connections()
+    assert await within(next_published) is None
+    await backend.disconnect()
+
+
+async def test_a_broadcast_connects_again_after_it_lost_its_connection(database: Database) -> None:
+    broadcast = Broadcast(database.url)
+    await broadcast.connect()
+    async with broadcast.subscribe("chatroom") as subscriber:
+        await database.kill_connections()
+        with pytest.raises(Unsubscribed):
+            await within(subscriber.get())
+    with pytest.raises(BroadcastDisconnected):
+        await broadcast.publish("chatroom", "lost")
+    await broadcast.connect()
+    async with broadcast.subscribe("chatroom") as subscriber:
+        await broadcast.publish("chatroom", "hello")
+        assert await receive(subscriber, 1) == ["hello"]
+    await broadcast.disconnect()

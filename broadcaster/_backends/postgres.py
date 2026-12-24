@@ -18,6 +18,9 @@ DEFAULT_MAX_POOL_SIZE = 10
 # One connection listens, one is ready to publish.
 MIN_POOL_SIZE = 2
 
+# Seconds to wait for the server when a connection goes back to the pool.
+RELEASE_TIMEOUT = 10.0
+
 # TCP keepalive on the Postgres connections.
 #
 # A LISTEN connection is idle by nature: it sends nothing and waits for NOTIFYs.
@@ -184,9 +187,17 @@ class PostgresBackend(BroadcastBackend):
         try:
             conn.remove_termination_listener(self._termination_listener)
         except asyncpg.InterfaceError:
+            # The connection was lost, so asyncpg already took it back.
             logger.debug("Postgres connection already released at disconnect")
-        finally:
-            await self._pool.release(conn)
+            return
+        try:
+            await self._pool.release(conn, timeout=RELEASE_TIMEOUT)
+        except (OSError, asyncpg.InterfaceError, asyncpg.PostgresError) as exc:
+            # asyncpg closed the connection and freed its place in the pool.
+            logger.warning(
+                "Postgres did not reset a released connection, closed it: %s",
+                type(exc).__name__,
+            )
 
     def _connected(self) -> asyncpg.pool.PoolConnectionProxy:
         if self._conn is None:
