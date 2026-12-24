@@ -33,15 +33,19 @@ class PulsarBackend(BroadcastBackend):
         parsed_url = urlparse(url)
         host = parsed_url.hostname or "localhost"
         self._service_url = f"pulsar://{host}:{_port_of(parsed_url) or 6650}"
+        self._max_queue_size = max_queue_size
         self._client: pulsar.Client | None = None
         self._producers: dict[str, pulsar.Producer] = {}
         self._consumers: dict[str, pulsar.Consumer] = {}
         self._receiver_tasks: dict[str, asyncio.Task[None]] = {}
-        self._shared_queue: asyncio.Queue[Event] = asyncio.Queue(maxsize=max_queue_size)
 
     @override
     async def connect(self) -> None:
         if self._client is None:
+            # A new queue, so that nothing from before a disconnect is left in it.
+            self._shared_queue: asyncio.Queue[Event | Exception] = asyncio.Queue(
+                maxsize=self._max_queue_size
+            )
             self._client = await asyncio.to_thread(pulsar.Client, self._service_url)
 
     @override
@@ -102,15 +106,26 @@ class PulsarBackend(BroadcastBackend):
     async def next_published(self) -> Event:
         if self._client is None:
             raise RuntimeError("Not connected to Pulsar broker")
-        return await self._shared_queue.get()
+        item = await self._shared_queue.get()
+        if isinstance(item, Exception):
+            raise item
+        return item
 
     async def _receiver(self, channel: str, consumer: pulsar.Consumer) -> None:
-        while True:
-            try:
+        """Pass the messages of a channel on to next_published().
+
+        The Pulsar client reconnects by itself, so an error here means that the consumer
+        is of no more use. It is passed on too, and ends every subscriber.
+        """
+        try:
+            while True:
                 message = await asyncio.to_thread(consumer.receive)
-                content = message.data().decode()
                 await asyncio.to_thread(consumer.acknowledge, message)
+                try:
+                    content = message.data().decode()
+                except UnicodeDecodeError:
+                    logger.warning("Skipped a Pulsar message that is not UTF-8 text")
+                    continue
                 await self._shared_queue.put(Event(channel=channel, message=content))
-            except Exception as exc:  # noqa: BLE001 - retry transient driver failures.
-                logger.warning("Pulsar receive failed (%s), retrying", type(exc).__name__)
-                await asyncio.sleep(1)
+        except Exception as exc:  # noqa: BLE001 - the driver's errors have no common base.
+            await self._shared_queue.put(exc)
