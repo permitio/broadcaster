@@ -19,7 +19,7 @@ from broadcaster._backends import redis as redis_backend
 from broadcaster._backends._keepalive import tcp_keepalive_options
 from broadcaster._backends.base import override
 from broadcaster._base import Subscriber, Unsubscribed
-from tests.helpers import receive, within
+from tests.helpers import distant, receive, within
 from tests.redis_server import RedisServer, free_port, run_redis
 
 pytestmark = [pytest.mark.integration, pytest.mark.redis]
@@ -247,8 +247,8 @@ async def test_disconnect_lets_a_publish_in_progress_finish(
             server.unpause()
         await within(disconnecting)
         results = await within(asyncio.gather(*publishing, return_exceptions=True))
-        assert [type(result) for result in results] == [type(None)] + [BroadcastDisconnected] * 2
-        assert await receive(subscriber, 1) == ["0"]
+        assert results == [None] * 3
+        assert await receive(subscriber, 3) == ["0", "1", "2"]
 
 
 async def test_disconnect_while_a_publish_connects_again(
@@ -273,8 +273,9 @@ async def test_disconnect_while_a_publish_connects_again(
     await within(connecting.wait())
     await within(broadcast.disconnect())
     gate.set()
+    with pytest.raises(BroadcastDisconnected):
+        await within(publishing)
     # The server fixture checks that no connection is left.
-    await within(publishing)
 
 
 async def test_disconnect_while_the_first_subscribe_connects(server: RedisServer) -> None:
@@ -358,6 +359,78 @@ async def test_concurrent_publishes_arrive_in_order(server: RedisServer) -> None
     ):
         await asyncio.gather(*[broadcast.publish("chatroom", text) for text in messages])
         assert await receive(subscriber, len(messages)) == messages
+
+
+async def test_a_burst_of_publishes_does_not_wait_for_one_reply_at_a_time(
+    server: RedisServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(redis_backend, "PUBLISH_TIMEOUT_SECONDS", 2)
+    messages = [str(number) for number in range(200)]
+    async with (
+        Broadcast(server.url) as listening,
+        listening.subscribe("chatroom") as subscriber,
+        distant(server.port) as distant_port,
+        Broadcast(f"redis://127.0.0.1:{distant_port}") as publishing,
+    ):
+        await asyncio.gather(*[publishing.publish("chatroom", text) for text in messages])
+        assert await receive(subscriber, len(messages)) == messages
+
+
+async def test_a_refused_publish_leaves_the_others_working(server: RedisServer) -> None:
+    async with Broadcast(server.url) as broadcast, broadcast.subscribe("allowed") as subscriber:
+        server.cli("ACL", "SETUSER", "default", "resetchannels", "&allowed")
+        try:
+            results = await asyncio.gather(
+                broadcast.publish("allowed", "one"),
+                broadcast.publish("forbidden", "refused"),
+                broadcast.publish("allowed", "two"),
+                return_exceptions=True,
+            )
+        finally:
+            server.cli("ACL", "SETUSER", "default", "allchannels")
+        assert [type(result) for result in results] == [type(None), NoPermissionError, type(None)]
+        assert await receive(subscriber, 2) == ["one", "two"]
+
+
+async def test_a_cancelled_publish_keeps_the_replies_of_the_others_in_step(
+    server: RedisServer,
+) -> None:
+    async with Broadcast(server.url) as broadcast, broadcast.subscribe("allowed") as subscriber:
+        server.cli("ACL", "SETUSER", "default", "resetchannels", "&allowed")
+        try:
+            cancelled = asyncio.create_task(broadcast.publish("allowed", "cancelled"))
+            refused = asyncio.create_task(broadcast.publish("forbidden", "refused"))
+            await asyncio.sleep(0)
+            cancelled.cancel()
+            await within(broadcast.publish("allowed", "after"))
+            with pytest.raises(NoPermissionError):
+                await within(refused)
+        finally:
+            server.cli("ACL", "SETUSER", "default", "allchannels")
+        assert await receive(subscriber, 2) == ["cancelled", "after"]
+
+
+async def test_publishing_recovers_from_a_silent_redis_when_callers_give_up_first(
+    server: RedisServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(redis_backend, "PUBLISH_TIMEOUT_SECONDS", 0.4)
+    async with (
+        distant(server.port, delay=0) as distant_port,
+        Broadcast(f"redis://127.0.0.1:{distant_port}") as broadcast,
+    ):
+        backend = broadcast._backend
+        assert isinstance(backend, redis_backend.RedisBackend)
+        assert backend._publisher is not None
+        before = backend._publisher._connection
+        server.pause()
+        try:
+            with pytest.raises(TimeoutError):
+                await within(broadcast.publish("chatroom", "lost"), 0.1)
+            await asyncio.sleep(1)
+        finally:
+            server.unpause()
+        await broadcast.publish("chatroom", "after")
+        assert backend._publisher._connection is not before
 
 
 async def test_subscribe_returns_once_redis_confirmed(server: RedisServer) -> None:
