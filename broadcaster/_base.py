@@ -297,9 +297,10 @@ class Broadcast:
         Each message arrives as an event of its own, as if publish() had sent it. An empty
         sequence does nothing.
 
-        When this raises or is cancelled, the broker may have none, some or all of the
-        messages. It has none when the reason is a message that cannot be encoded, or that
-        is too long for PostgreSQL or Kafka.
+        A message that cannot be encoded, or that is too long for PostgreSQL or Kafka, is
+        refused before any is sent. When this raises for another reason or is cancelled, the
+        broker may have none, some or all of the messages. With PostgreSQL and Kafka these are
+        the first ones, without a gap.
 
         Args:
             channel: The name of the channel, which is a topic in Kafka and Pulsar.

@@ -203,6 +203,35 @@ is no answer.
 The `pulsar` extra cannot be installed on Python 3.15, because `pulsar-client` has no build
 for it yet.
 
+## Publish several messages at once
+
+`publish_many()` sends a sequence of messages to one channel. They arrive in that order, each
+as an event of its own. It takes few round trips, where a loop of `publish()` takes one for
+each message.
+
+```python
+await bus.publish_many("orders", ["Order 42 packed", "Order 42 shipped"])
+```
+
+It raises the errors of `publish()`. A message that cannot be encoded, or that is too long for
+PostgreSQL or Kafka, is refused before any is sent. After any other error, or when the call is
+cancelled, some of the messages may have been sent. Sending all of them again can deliver
+those twice.
+
+| Backend | One round trip carries | After an error |
+| --- | --- | --- |
+| Redis | Up to 1,000 messages or 1 MiB | A message that Redis refuses does not stop those sent with it |
+| PostgreSQL | Up to 1,000 different messages | The first messages were sent, without a gap |
+| Kafka | A batch of 16 KiB | The first messages were sent, without a gap |
+| Pulsar | Up to 1,000 messages | Messages after the one that failed may have been sent |
+
+- PostgreSQL delivers equal messages of one transaction only once, so a message that repeats
+  starts another round trip.
+- Kafka keeps the order within a partition. One call uses one partition, which is chosen at
+  random for each call. The order between calls holds only in a topic with one partition.
+  Many small calls at the same time are slower than `publish()`, whose messages share batches.
+- The time limits of Redis and PostgreSQL apply to each round trip.
+
 ## Handle an interrupted subscription
 
 The Kafka and Pulsar clients reconnect by themselves, and subscribers wait until they do. With
