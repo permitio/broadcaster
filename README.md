@@ -42,7 +42,7 @@ of the message. Leaving the block unsubscribes the listener and closes the conne
 
 ## Run the chat example and tests
 
-The source tree requires Python 3.11 or newer. Use the Python version in `.python-version`
+Broadcaster requires Python 3.11 or newer. Use the Python version in `.python-version`
 for development. See the [upgrade guide][migration] for changes since 0.2.7.
 
 ```bash
@@ -72,8 +72,8 @@ that subscribes to a channel gets its messages, except [with Pulsar](#pulsar).
 | Apache Kafka | `kafka` | `kafka://localhost:9092` |
 | Apache Pulsar | `pulsar` | `pulsar://localhost:6650` |
 
-The configuration below describes the source tree. Keep credentials in a secret manager
-and pass connection settings to the application at runtime. Avoid logging broker URLs.
+Keep credentials in a secret manager and pass connection settings to the application at
+runtime. Avoid logging broker URLs.
 
 ### Redis
 
@@ -115,13 +115,17 @@ text is skipped, with a warning in the log.
 ### PostgreSQL
 
 Both `postgres://` and `postgresql://` select this backend. Every `Broadcast` with the
-same URL in one event loop shares a connection pool. The pool opens 2 connections, one to
-listen and one ready to publish, and grows to at most 10. Set `BROADCASTER_PG_MAX_POOL_SIZE`
-to another positive integer to change that limit. With 1 the pool opens 1 connection.
+same URL in one event loop shares a connection pool. The pool opens 2 connections and grows
+to at most 10. Set `BROADCASTER_PG_MAX_POOL_SIZE` to another positive integer to change that
+limit. With 1 the pool opens 1 connection.
 
-An open `Broadcast` holds one connection until `disconnect()`. When the limit is reached,
-`connect()` waits for another `Broadcast` to disconnect. A process that listens with one and
-publishes with another needs a limit of at least 2.
+An open `Broadcast` holds one connection, on which it listens and publishes, until
+`disconnect()`. When the limit is reached, `connect()` waits for another `Broadcast` to
+disconnect. A process that listens with one and publishes with another needs a limit of at
+least 2.
+
+PostgreSQL limits a message to 7,999 bytes and a channel name to 63 bytes. `publish()` raises
+an error for a longer one.
 
 The backend enables TCP keepalive to detect a silent peer during an idle `LISTEN`.
 The defaults are 30 seconds of inactivity, 10 seconds between probes and three missed
