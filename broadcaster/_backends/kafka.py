@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import re
 import ssl
 from urllib.parse import urlparse
 
@@ -16,6 +17,17 @@ logger = logging.getLogger(__name__)
 SUBSCRIBE_TIMEOUT_SECONDS = 40.0
 ASSIGNMENT_POLL_SECONDS = 0.01
 ASSIGNMENT_POLLS = 100
+
+TOPIC_NAME = re.compile(r"(?!\.{1,2}\Z)[a-zA-Z0-9._-]{1,249}")
+
+
+def _check_topic_name(channel: str) -> None:
+    """Refuse at once what aiokafka would ask the brokers about for 40 seconds."""
+    if not TOPIC_NAME.fullmatch(channel):
+        raise ValueError(
+            f"{channel!r} is not a valid Kafka topic name: use 1 to 249 letters, digits, "
+            "'.', '_' and '-'"
+        )
 
 
 class KafkaBackend(BroadcastBackend):
@@ -101,12 +113,14 @@ class KafkaBackend(BroadcastBackend):
         """Subscribe to a topic, and return once messages published from now on arrive.
 
         Raises:
+            ValueError: The channel is not a valid topic name.
             KafkaTimeoutError: Kafka did not assign the topic in time.
             KafkaError: The topic does not exist and is not created on demand, or the
                 user may not read it.
         """
         if channel in self._channels:
             return
+        _check_topic_name(channel)
         # Waits for the topic to exist: asking for it creates it, where brokers allow that.
         await self._producer.partitions_for(channel)
         self._channels.add(channel)
@@ -167,6 +181,7 @@ class KafkaBackend(BroadcastBackend):
 
     @override
     async def publish(self, channel: str, message: str) -> None:
+        _check_topic_name(channel)
         await self._producer.send_and_wait(channel, message.encode("utf8"))
 
     @override

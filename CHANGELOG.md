@@ -31,7 +31,8 @@ See the [upgrade guide](MIGRATION.md) for what to check before you upgrade.
   unacknowledged data waits on Linux. Refuse to subscribe to a channel name of more than
   63 bytes.
 - Kafka: keep the other channels, and their position, when a channel is added or left. Return
-  from `subscribe()` once the topic is assigned. Refuse credentials in the URL.
+  from `subscribe()` once the topic is assigned. Refuse credentials in the URL
+  and channels that are not valid topic names.
 - Kafka, Pulsar and Redis: skip messages that are not UTF-8 text.
 - Pulsar: end subscribers when a receiver fails. Start each connection with an empty queue.
   Receive each channel in a thread of its own, so that many channels do not block the

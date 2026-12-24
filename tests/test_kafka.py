@@ -92,6 +92,16 @@ async def test_no_message_arrives_from_a_channel_that_was_left(topics: tuple[str
             assert await receive(subscriber, 1) == ["listening again"]
 
 
+async def test_a_channel_that_cannot_be_a_topic_is_refused_at_once() -> None:
+    async with Broadcast(KAFKA_URL) as broadcast:
+        for channel in ("room:1", "two words", "é", "", "..", "x" * 250):
+            with pytest.raises(ValueError, match="not a valid Kafka topic name"):
+                await within(broadcast.publish(channel, "hello"))
+            with pytest.raises(ValueError, match="not a valid Kafka topic name"):
+                async with broadcast.subscribe(channel):
+                    pass
+
+
 async def test_messages_that_are_not_text_are_skipped(
     topics: tuple[str, str], caplog: pytest.LogCaptureFixture
 ) -> None:

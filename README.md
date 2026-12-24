@@ -161,6 +161,9 @@ Set the following environment variables before constructing `Broadcast`.
 arrive. A missing topic is created if the brokers allow it (`auto.create.topics.enable`).
 Otherwise `subscribe()` fails after 40 seconds. A message that is not UTF-8 text is skipped.
 
+A channel is a Kafka topic, so its name has 1 to 249 letters, digits, `.`, `_` and `-`.
+`subscribe()` and `publish()` raise `ValueError` for any other.
+
 See the [aiokafka API][aiokafka] for the underlying client options.
 
 ### Pulsar
