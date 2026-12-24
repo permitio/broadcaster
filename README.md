@@ -109,7 +109,7 @@ Set the following environment variables before constructing `Broadcast`.
 
 `subscribe()` returns once Kafka has assigned the topic, so messages published after it
 arrive. A missing topic is created if the brokers allow it (`auto.create.topics.enable`).
-Otherwise `subscribe()` fails after 40 seconds.
+Otherwise `subscribe()` fails after 40 seconds. A message that is not UTF-8 text is skipped.
 
 See the [aiokafka API][aiokafka] for the underlying client options.
 

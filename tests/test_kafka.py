@@ -92,6 +92,25 @@ async def test_no_message_arrives_from_a_channel_that_was_left(topics: tuple[str
             assert await receive(subscriber, 1) == ["listening again"]
 
 
+async def test_messages_that_are_not_text_are_skipped(
+    topics: tuple[str, str], caplog: pytest.LogCaptureFixture
+) -> None:
+    one, _ = topics
+    producer = AIOKafkaProducer(bootstrap_servers=KAFKA_URL.removeprefix("kafka://"))
+    await producer.start()
+    try:
+        async with Broadcast(KAFKA_URL) as broadcast, broadcast.subscribe(one) as subscriber:
+            await producer.send_and_wait(one, key=b"deleted", value=None)
+            await producer.send_and_wait(one, b"\xff-not-utf8")
+            await broadcast.publish(one, "text")
+            assert await receive(subscriber, 1) == ["text"]
+    finally:
+        await producer.stop()
+    warnings = [r for r in caplog.records if r.name == "broadcaster._backends.kafka"]
+    assert len(warnings) == 1
+    assert "not-utf8" not in caplog.text
+
+
 async def test_a_failed_connect_leaves_nothing_open_and_logs_nothing_itself(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

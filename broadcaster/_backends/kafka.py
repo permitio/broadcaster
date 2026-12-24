@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 from urllib.parse import urlparse
 
@@ -8,6 +9,8 @@ from aiokafka.helpers import create_ssl_context
 
 from broadcaster._backends.base import BroadcastBackend, override
 from broadcaster._base import Event
+
+logger = logging.getLogger(__name__)
 
 SUBSCRIBE_TIMEOUT_SECONDS = 40.0
 ASSIGNMENT_POLL_SECONDS = 0.01
@@ -178,4 +181,7 @@ class KafkaBackend(BroadcastBackend):
             # A null value is a Kafka tombstone, not a text message.
             if message.value is None:
                 continue
-            return Event(channel=message.topic, message=message.value.decode("utf8"))
+            try:
+                return Event(channel=message.topic, message=message.value.decode("utf8"))
+            except UnicodeDecodeError:
+                logger.warning("Skipped a Kafka message that is not UTF-8 text")
