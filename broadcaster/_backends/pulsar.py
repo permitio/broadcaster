@@ -1,6 +1,8 @@
 import asyncio
 import contextlib
 import logging
+import threading
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from urllib.parse import ParseResult, urlparse
@@ -14,6 +16,8 @@ logger = logging.getLogger(__name__)
 
 # How long disconnect() waits for the broker to answer the calls in progress.
 CLOSE_GRACE_SECONDS = 2.0
+# How often a send that waits for its answer looks whether the client is closed.
+CLOSED_POLL_SECONDS = 0.1
 
 
 def _port_of(url: ParseResult) -> int | None:
@@ -49,6 +53,36 @@ async def _close_when_open(
         await _close(opening.result())
 
 
+def _send_all(
+    producer: pulsar.Producer, contents: Sequence[bytes], closed: threading.Event
+) -> None:
+    """Send in order without waiting for each answer, and raise the first failure."""
+    answers = threading.Semaphore(0)
+    failures: list[pulsar.Result] = []
+
+    def on_answer(result: pulsar.Result, _message_id: object) -> None:
+        if result != pulsar.Result.Ok:
+            failures.append(result)
+        answers.release()
+
+    sent = 0
+    for content in contents:
+        producer.send_async(content, on_answer)
+        sent += 1
+        # The client refuses a message that is too big before the call returns.
+        if failures:
+            break
+    for _ in range(sent):
+        # A client that is closed meanwhile may never answer. Its send() would wait forever.
+        while not answers.acquire(timeout=CLOSED_POLL_SECONDS):
+            if closed.is_set():
+                raise pulsar.AlreadyClosed("Pulsar error: AlreadyClosed")
+    if failures:
+        name = failures[0].name
+        error = getattr(pulsar.exceptions, name, pulsar.PulsarException)
+        raise error(f"Pulsar error: {name}")
+
+
 class PulsarBackend(BroadcastBackend):
     """Receive messages from all subscribed Pulsar topics via a shared queue."""
 
@@ -73,12 +107,14 @@ class PulsarBackend(BroadcastBackend):
                 maxsize=self._max_queue_size
             )
             self._client = await asyncio.to_thread(pulsar.Client, self._service_url)
+            self._client_closed = threading.Event()
 
     @override
     async def disconnect(self) -> None:
         if self._client is None:
             return
         client, self._client = self._client, None
+        client_closed = self._client_closed
         producers, self._producers = self._producers, {}
         for channel in tuple(self._receiver_tasks):
             await self.unsubscribe(channel)
@@ -91,6 +127,7 @@ class PulsarBackend(BroadcastBackend):
                 await _close_when_open(creating)
         # Also ends what still waits for the broker.
         await _close(client)
+        client_closed.set()
         for creating in producers.values():
             creating.cancel()
             _failed(creating)  # Retrieves its error, which asyncio would log otherwise.
@@ -131,8 +168,12 @@ class PulsarBackend(BroadcastBackend):
 
     @override
     async def publish(self, channel: str, message: str) -> None:
+        await self._send(channel, [str(message).encode()])
+
+    async def _send(self, channel: str, contents: Sequence[bytes]) -> None:
         if self._client is None:
             raise RuntimeError("Not connected to Pulsar broker")
+        client_closed = self._client_closed
 
         creating = self._producers.get(channel)
         if creating is None or _failed(creating):
@@ -144,7 +185,7 @@ class PulsarBackend(BroadcastBackend):
         if creating.cancelled():
             raise RuntimeError("Not connected to Pulsar broker")
         try:
-            await asyncio.to_thread(creating.result().send, str(message).encode())
+            await asyncio.to_thread(_send_all, creating.result(), contents, client_closed)
         except Exception:
             # Another publish that failed on this producer may have replaced it already.
             if self._producers.get(channel) is creating:

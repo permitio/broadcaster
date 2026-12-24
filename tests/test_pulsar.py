@@ -5,6 +5,7 @@ import logging
 import os
 import queue
 import threading
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
@@ -52,8 +53,11 @@ class FakeProducer:
         self._reader = reader
         self.closed = False
 
-    def send(self, content: bytes) -> None:
+    def send_async(self, content: bytes, callback: Callable[[object, object], None]) -> None:
+        import pulsar  # noqa: PLC0415
+
         self._reader.incoming.put(content)
+        callback(pulsar.Result.Ok, None)
 
     def close(self) -> None:
         self.closed = True
@@ -72,7 +76,7 @@ class FakeClient:
         self.answering.wait(timeout=10)
         return self.readers.setdefault(channel, FakeReader())
 
-    def create_producer(self, channel: str) -> FakeProducer:
+    def create_producer(self, channel: str, **_options: object) -> FakeProducer:
         self.answering.wait(timeout=10)
         if self.closed:
             raise RuntimeError("AlreadyClosed")
@@ -165,14 +169,14 @@ async def test_a_failed_publish_does_not_wait_for_the_producer_to_close(
     closing = threading.Event()
     may_close = threading.Event()
 
-    def time_out(_producer: FakeProducer, _content: bytes) -> None:
+    def time_out(_producer: FakeProducer, _content: bytes, _callback: object) -> None:
         raise RuntimeError("TimeOut")
 
     def close(producer: FakeProducer) -> None:
         closing.set()
         producer.closed = may_close.wait(timeout=10)
 
-    monkeypatch.setattr(FakeProducer, "send", time_out)
+    monkeypatch.setattr(FakeProducer, "send_async", time_out)
     monkeypatch.setattr(FakeProducer, "close", close)
     async with Broadcast("pulsar://localhost") as broadcast:
         try:
@@ -199,16 +203,20 @@ async def test_a_failed_connect_is_left_to_the_caller(
 async def test_concurrent_publishes_that_fail_raise_the_error_of_the_driver(
     client: FakeClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def fail(_producer: FakeProducer, _content: bytes) -> None:
-        raise RuntimeError("no broker")
+    import pulsar  # noqa: PLC0415
+
+    def fail(
+        _producer: FakeProducer, _content: bytes, callback: Callable[[object, object], None]
+    ) -> None:
+        callback(pulsar.Result.ConnectError, None)
 
     async with Broadcast("pulsar://localhost") as broadcast, broadcast.subscribe("one"):
         await broadcast.publish("one", "opens the producer")
-        monkeypatch.setattr(FakeProducer, "send", fail)
+        monkeypatch.setattr(FakeProducer, "send_async", fail)
         errors = await asyncio.gather(
             *(broadcast.publish("one", "lost") for _ in range(3)), return_exceptions=True
         )
-    assert [str(error) for error in errors] == ["no broker"] * 3
+    assert [type(error) for error in errors] == [pulsar.ConnectError] * 3
     assert client.closed
 
 
@@ -262,7 +270,7 @@ async def test_a_cancelled_first_publish_leaves_its_producer_for_the_next(
 async def test_a_producer_that_cannot_be_created_is_tried_again(
     client: FakeClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def refuse(_channel: str) -> None:
+    def refuse(_channel: str, **_options: object) -> None:
         raise RuntimeError("no such topic")
 
     async with (
@@ -329,7 +337,7 @@ async def test_disconnect_ends_a_first_publish_that_the_driver_never_answers(
 ) -> None:
     answering = threading.Event()
 
-    def never_return(_channel: str) -> None:
+    def never_return(_channel: str, **_options: object) -> None:
         answering.wait(timeout=10)
 
     monkeypatch.setattr(client, "create_producer", never_return)
@@ -366,7 +374,7 @@ async def test_disconnect_does_not_wait_long_for_a_subscribe(client: FakeClient)
 async def test_a_cancelled_first_publish_that_fails_does_not_fail_the_next(
     client: FakeClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def refuse(_channel: str) -> None:
+    def refuse(_channel: str, **_options: object) -> None:
         client.answering.wait(timeout=10)
         raise RuntimeError("no such topic")
 
@@ -397,6 +405,21 @@ async def test_disconnect_ends_a_publish_that_waits_for_the_broker(client: FakeC
         await within(publishing[1])
     assert client.closed
     assert [producer.closed for producer in client.producers] == [True]
+
+
+async def test_disconnect_ends_a_publish_that_is_never_answered(
+    client: FakeClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Pulsar's client loses answers when it is closed at that moment.
+    monkeypatch.setattr(FakeProducer, "send_async", lambda *_: None)
+    broadcast = Broadcast("pulsar://localhost")
+    await broadcast.connect()
+    publishing = asyncio.create_task(broadcast.publish("one", "lost"))
+    await asyncio.sleep(0.05)
+    await within(broadcast.disconnect())
+    with pytest.raises(BroadcastDisconnected):
+        await within(publishing)
+    assert client.closed
 
 
 # --- against a real broker -------------------------------------------------------------
