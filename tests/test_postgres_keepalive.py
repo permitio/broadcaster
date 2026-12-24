@@ -110,6 +110,7 @@ def _listener_socket(broadcast: Broadcast) -> socket.socket:
     # the pooled connection is a proxy; the real asyncpg Connection is ._con
     assert isinstance(broadcast._backend, PostgresBackend)
     conn = broadcast._backend._conn
+    assert conn is not None
     inner = getattr(conn, "_con", conn)
     return cast("socket.socket", inner._transport.get_extra_info("socket"))
 
