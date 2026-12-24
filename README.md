@@ -176,6 +176,7 @@ A channel is a Kafka topic, so its name has 1 to 249 letters, digits, `.`, `_` a
 `subscribe()` and `publish()` raise `ValueError` for any other.
 
 See the [aiokafka API][aiokafka] for the underlying client options.
+Keep the logger `aiokafka` at `INFO` or higher in production. `DEBUG` is for development only.
 
 ### Pulsar
 
