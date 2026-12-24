@@ -636,31 +636,45 @@ async def test_subscriber_works_when_redis_py_renames_its_stream(
             server.unpause()
 
 
-async def test_disconnect_does_not_wait_for_a_message_that_cannot_be_sent(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("ends_with", ["timeout", "disconnect"])
+async def test_message_that_cannot_be_sent_does_not_keep_the_socket(
+    monkeypatch: pytest.MonkeyPatch, ends_with: str
 ) -> None:
     monkeypatch.setattr(redis_backend, "CLOSE_TIMEOUT_SECONDS", 0.2)
-    stop = asyncio.Event()
+    if ends_with == "timeout":
+        monkeypatch.setattr(redis_backend, "PUBLISH_TIMEOUT_SECONDS", 0.3)
+    read_again = asyncio.Event()
+    arrived = asyncio.Future[int]()
 
     async def stop_reading(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         await reader.read(65536)
         # The answers to the two CLIENT SETINFO that redis-py starts with.
         writer.write(b"+OK\r\n+OK\r\n")
-        await stop.wait()
-        writer.transport.abort()
+        await read_again.wait()
+        size = 0
+        with contextlib.suppress(ConnectionError):
+            while data := await reader.read(65536):
+                size += len(data)
+        arrived.set_result(size)
+        writer.close()
 
+    message = "x" * 20_000_000
     async with await asyncio.start_server(stop_reading, "127.0.0.1", 0) as silent:
         port = silent.sockets[0].getsockname()[1]
         broadcast = Broadcast(f"redis://127.0.0.1:{port}")
         await broadcast.connect()
-        publishing = asyncio.create_task(broadcast.publish("chatroom", "x" * 20_000_000))
+        publishing = asyncio.create_task(broadcast.publish("chatroom", message))
         await asyncio.sleep(0.1)
-        try:
-            await within(broadcast.disconnect(), 2)
+        if ends_with == "timeout":
+            with pytest.raises(RedisTimeoutError):
+                await within(publishing)
+        await within(broadcast.disconnect(), 2)
+        if ends_with == "disconnect":
             with pytest.raises(BroadcastDisconnected):
-                await publishing
-        finally:
-            stop.set()
+                await within(publishing)
+        read_again.set()
+        # An open socket would go on sending.
+        assert await within(arrived) < len(message)
 
 
 async def test_next_published_waits_for_the_first_subscribe(server: RedisServer) -> None:

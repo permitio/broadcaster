@@ -203,11 +203,15 @@ async def test_acl_user_and_database(tls_server: RedisServer, certificates: Cert
         assert await receive(subscriber, 1) == ["hello"]
 
 
-async def test_acl_user_with_a_wrong_password(server: RedisServer) -> None:
-    # Without TLS: redis-py does not wait for the TLS goodbye here, and the loop ends first.
-    server.cli("ACL", "SETUSER", "app:team", "on", ">p@ss", "~*", "&*", "+@all")
-    with pytest.raises(AuthenticationError):
-        await Broadcast(f"redis://app%3Ateam:wrong@localhost:{server.port}").connect()
+def test_refused_login_leaves_no_open_socket(
+    tls_server: RedisServer, certificates: Certificates
+) -> None:
+    url = f"rediss://nobody:wrong@localhost:{tls_server.port}?ssl_ca_certs={certificates.ca}"
+    # The end of the loop does not always come before the end of the TLS goodbye.
+    for _ in range(20):
+        with pytest.raises(AuthenticationError):
+            asyncio.run(Broadcast(url).connect())
+    gc.collect()
 
 
 async def test_channels_are_shared_by_all_databases(server: RedisServer) -> None:

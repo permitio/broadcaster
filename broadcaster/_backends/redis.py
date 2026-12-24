@@ -144,14 +144,22 @@ def _tls_options(query: dict[str, str]) -> dict[str, Any]:
     return options
 
 
-class _TLSConnection(SSLConnection):
+class _Connection(Connection):
     @override
-    def _connection_arguments(self) -> dict[str, Any]:
-        # Over TLS the socket closes after a goodbye, which a silent peer does not answer.
-        # asyncio would keep the socket open for 30 seconds, and redis-py has no option for it.
-        # Half of the time limit in _close(), which would otherwise leave the socket open.
-        goodbye = CLOSE_TIMEOUT_SECONDS / 2
-        return {**super()._connection_arguments(), "ssl_shutdown_timeout": goodbye}
+    async def disconnect(self, *args: Any, **kwargs: Any) -> None:
+        # Private in redis-py, which forgets it while closing. Another version may not have it.
+        writer: Any = getattr(self, "_writer", None)
+        try:
+            await super().disconnect(*args, **kwargs)
+        finally:
+            # A socket stays open until a silent peer has read what was sent to it, or has
+            # answered the TLS goodbye. This closes it now, and does nothing to a closed one.
+            if writer is not None:
+                writer.transport.abort()
+
+
+class _TLSConnection(_Connection, SSLConnection):
+    pass
 
 
 class RedisBackend(BroadcastBackend):
@@ -165,7 +173,7 @@ class RedisBackend(BroadcastBackend):
 
     def __init__(self, url: str) -> None:
         self._options = connection_options(url)
-        self._connection_class = _TLSConnection if urlsplit(url).scheme == "rediss" else Connection
+        self._connection_class = _TLSConnection if urlsplit(url).scheme == "rediss" else _Connection
         self._publisher: _Publisher | None = None
         self._subscriber: _Subscriber | None = None
 
