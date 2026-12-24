@@ -1,14 +1,8 @@
-#!/bin/sh -e
+#!/usr/bin/env bash
+set -euo pipefail
 
-export PREFIX=""
-if [ -d 'venv' ]; then
-    export PREFIX="venv/bin/"
-fi
-export SOURCE_FILES="broadcaster tests"
-
-set -x
-
-${PREFIX}black --check --diff --target-version=py37 $SOURCE_FILES
-${PREFIX}flake8 $SOURCE_FILES
-${PREFIX}mypy $SOURCE_FILES
-${PREFIX}isort --check --diff --project=broadcaster $SOURCE_FILES
+uv lock --check
+uv run --no-sync ruff check
+uv run --no-sync ruff format --check
+uv run --no-sync ty check
+uv run --no-sync typos

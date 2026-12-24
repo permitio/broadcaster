@@ -1,10 +1,42 @@
-*.pyc
-test.db
-.coverage
-.pytest_cache/
-.mypy_cache/
+# Python builds, tests and development environments
+__pycache__/
+*.py[cod]
 *.egg-info/
+.venv/
 venv/
 build/
 dist/
-.venv/
+.cache/
+.pytest_cache/
+.mypy_cache/
+test.db
+.ruff_cache/
+.ty_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+*.log
+
+# Local configuration and credentials
+.env*
+!.env.example
+.pypirc
+.npmrc
+*.pem
+*.key
+*.p12
+*.pfx
+*.tfstate*
+credentials*
+.aws/credentials
+
+# Workflow tests and generated previews
+node_modules/
+slack-previews/
+
+# Editors and OS files
+.DS_Store
+.idea/
+.vscode/
+*.swp

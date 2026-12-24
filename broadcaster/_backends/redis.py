@@ -1,38 +1,111 @@
-import typing
-from urllib.parse import urlparse
+import asyncio
+import logging
+import socket
+from urllib.parse import unquote, urlparse
 
-import asyncio_redis
+from redis.asyncio import Redis
+from redis.asyncio.retry import Retry
+from redis.backoff import NoBackoff
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import TimeoutError as RedisTimeoutError
 
-from .._base import Event
-from .base import BroadcastBackend
+from broadcaster._backends.base import BroadcastBackend, override
+from broadcaster._base import Event
+
+logger = logging.getLogger(__name__)
+
+
+def _keepalive_options() -> dict[int, int]:
+    idle = getattr(socket, "TCP_KEEPIDLE", None) or getattr(socket, "TCP_KEEPALIVE", None)
+    return {
+        option: value
+        for option, value in (
+            (idle, 30),
+            (getattr(socket, "TCP_KEEPINTVL", None), 10),
+            (getattr(socket, "TCP_KEEPCNT", None), 3),
+        )
+        if option is not None
+    }
 
 
 class RedisBackend(BroadcastBackend):
-    def __init__(self, url: str):
-        parsed_url = urlparse(url)
-        self._host = parsed_url.hostname or "localhost"
-        self._port = parsed_url.port or 6379
-        self._password = parsed_url.password or None
+    """Redis pub/sub with explicit subscription loss and TLS for rediss URLs."""
 
+    def __init__(self, url: str) -> None:
+        self._url = urlparse(url)
+
+    @override
     async def connect(self) -> None:
-        kwargs = {"host": self._host, "port": self._port, "password": self._password}
-        self._pub_conn = await asyncio_redis.Connection.create(**kwargs)
-        self._sub_conn = await asyncio_redis.Connection.create(**kwargs)
-        self._subscriber = await self._sub_conn.start_subscribe()
+        self._client = Redis(
+            host=self._url.hostname or "localhost",
+            port=self._url.port or 6379,
+            username=unquote(self._url.username) if self._url.username not in (None, "") else None,
+            password=unquote(self._url.password) if self._url.password is not None else None,
+            ssl=self._url.scheme == "rediss",
+            ssl_check_hostname=True,
+            decode_responses=True,
+            protocol=2,
+            socket_keepalive=True,
+            socket_keepalive_options=_keepalive_options(),
+            # Even a final retry calls redis-py's reconnect hook. A gap must be visible
+            # to subscribers so the application can reconnect and resynchronize.
+            retry=Retry(NoBackoff(), 0, supported_errors=()),
+        )
+        self._subscriber = self._client.pubsub()
+        self._pending: dict[str, asyncio.Event] = {}
+        self._lost = False
+        try:
+            await self._subscriber.connect()
+        except BaseException:
+            await self.disconnect()
+            raise
 
+    @override
     async def disconnect(self) -> None:
-        self._pub_conn.close()
-        self._sub_conn.close()
+        try:
+            await self._subscriber.aclose()
+        finally:
+            await self._client.aclose()
 
+    @override
     async def subscribe(self, channel: str) -> None:
-        await self._subscriber.subscribe([channel])
+        # SUBSCRIBE sends a command but returns before Redis acknowledges it.
+        # Wait for the reader to see that response before publishing on another socket.
+        ready = asyncio.Event()
+        self._pending[channel] = ready
+        try:
+            async with asyncio.timeout(10):
+                await self._subscriber.subscribe(channel)
+                await ready.wait()
+            if self._lost:
+                raise RedisConnectionError("Redis disconnected before acknowledging SUBSCRIBE")
+        finally:
+            del self._pending[channel]
 
+    @override
     async def unsubscribe(self, channel: str) -> None:
-        await self._subscriber.unsubscribe([channel])
+        if not self._lost:
+            await self._subscriber.unsubscribe(channel)
 
-    async def publish(self, channel: str, message: typing.Any) -> None:
-        await self._pub_conn.publish(channel, message)
+    @override
+    async def publish(self, channel: str, message: str) -> None:
+        await self._client.publish(channel, message)
 
-    async def next_published(self) -> Event:
-        message = await self._subscriber.next_published()
-        return Event(channel=message.channel, message=message.value)
+    @override
+    async def next_published(self) -> Event | None:
+        try:
+            while True:
+                message = await self._subscriber.get_message(timeout=None)
+                if message is None:
+                    continue
+                channel = message["channel"]
+                if message["type"] == "subscribe" and channel in self._pending:
+                    self._pending[channel].set()
+                elif message["type"] == "message":
+                    return Event(channel=channel, message=message["data"])
+        except (RedisConnectionError, RedisTimeoutError):
+            self._lost = True
+            for ready in self._pending.values():
+                ready.set()
+            logger.warning("Redis subscriber connection lost; ending subscriptions")
+            return None

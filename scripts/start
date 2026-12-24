@@ -1,15 +1,13 @@
-#!/bin/sh -e
-# Accepted values: postgres, kafka, redis, pulsar
-# If no variable provided all services will start
-if [ -n "$1" ]; then
-    if [ "$1" != "kafka" ] && [ "$1" != "redis" ] && [ "$1" != "postgres" ] && [ "$1" != "pulsar" ]; then
-        echo  "Not a valid value. Choose one or none:
-    kafka
-    redis
-    pulsar
-    postgres ";
-        exit 1;
-    fi
-fi
+#!/usr/bin/env bash
+set -euo pipefail
 
-docker-compose up $1
+for backend in "$@"; do
+  case "$backend" in
+  kafka | redis | postgres | pulsar) ;;
+  *)
+    echo "Unknown service: $backend. Choose kafka, redis, postgres or pulsar." >&2
+    exit 2
+    ;;
+  esac
+done
+docker compose up --wait --wait-timeout 240 "$@"

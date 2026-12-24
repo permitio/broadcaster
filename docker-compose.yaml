@@ -1,51 +1,63 @@
-version: '3'
+# Isolated integration fixtures. The clients run on the host and connect via loopback.
 services:
-  zookeeper:
-    image: "confluentinc/cp-zookeeper"
-    hostname: zookeeper
-    ports:
-      - 32181:32181
-    environment:
-      - ZOOKEEPER_CLIENT_PORT=32181
-      - ALLOW_ANONYMOUS_LOGIN=yes
   kafka:
-    image: confluentinc/cp-kafka
-    hostname: kafka
+    image: apache/kafka:4.4.0@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f
     ports:
-    - 9092:9092
-    - 29092:29092
-    depends_on:
-    - zookeeper
+      - "127.0.0.1:${BROADCASTER_KAFKA_PORT:-9092}:9092"
     environment:
-      - KAFKA_ZOOKEEPER_CONNECT=zookeeper:32181
-      - KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1
-      - KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
-      - KAFKA_ADVERTISED_LISTENERS=PLAINTEXT_HOST://localhost:29092,PLAINTEXT://localhost:9092
-      - KAFKA_BROKER_ID=1
-      - ALLOW_PLAINTEXT_LISTENER=yes
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: EXTERNAL://:9092,CONTROLLER://:9093,INTERNAL://:9094
+      KAFKA_ADVERTISED_LISTENERS: EXTERNAL://127.0.0.1:${BROADCASTER_KAFKA_PORT:-9092},INTERNAL://localhost:9094
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: EXTERNAL:PLAINTEXT,INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_HEAP_OPTS: "-Xms256m -Xmx512m"
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "localhost:9094", "--list"]
+      interval: 10s
+      timeout: 15s
+      retries: 12
   redis:
-    image: "redis:alpine"
+    image: redis:8.12.1-alpine@sha256:87c61606a75b9881ae72965b6c1e3a6d676294877cad108035812c34b06b7434
     ports:
-      - 6379:6379
+      - "127.0.0.1:${BROADCASTER_REDIS_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "-e", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
   postgres:
-    image: "postgres:12"
+    image: postgres:19.0-alpine3.24@sha256:aa5f1dbf672ed8bedc75f350272ce9614808adb0891aeed17ddcc7178b210cb4
     environment:
-      - POSTGRES_DB=broadcaster
-      - POSTGRES_PASSWORD=postgres
-      - POSTGRES_HOST_AUTH_METHOD=trust
-      - POSTGRES_USER=postgres
+      POSTGRES_DB: broadcaster
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_USER: postgres
     ports:
-      - 5432:5432
+      - "127.0.0.1:${BROADCASTER_POSTGRES_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "broadcaster"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
   pulsar:
-    image: apachepulsar/pulsar:3.3.1
-    command: bin/pulsar standalone
+    image: apachepulsar/pulsar:5.0.1@sha256:4507075d8c11b34629f3a0b41f48e3c659951e601538562ee0c088cd2c737ec0
+    environment:
+      PULSAR_MEM: "-Xms256m -Xmx512m -XX:MaxDirectMemorySize=512m"
+      PULSAR_PREFIX_brokerServicePort: ${BROADCASTER_PULSAR_PORT:-6650}
+    command:
+      - bash
+      - -euc
+      - |
+        bin/apply-config-from-env.py conf/standalone.conf
+        exec bin/pulsar standalone --advertised-address 127.0.0.1 --no-functions-worker
     ports:
-      - 6650:6650
-      - 8080:8080
-    volumes:
-      - pulsardata:/pulsar/data
-      - pulsarconf:/pulsar/conf
-
-volumes:
-  pulsardata:
-  pulsarconf:
+      - "127.0.0.1:${BROADCASTER_PULSAR_PORT:-6650}:${BROADCASTER_PULSAR_PORT:-6650}"
+    healthcheck:
+      test: ["CMD", "bin/pulsar-admin", "brokers", "healthcheck"]
+      interval: 10s
+      timeout: 20s
+      retries: 15

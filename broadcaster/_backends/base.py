@@ -1,26 +1,42 @@
-from typing import Any
+import sys
+from abc import ABC, abstractmethod
+from typing import TYPE_CHECKING
 
-from .._base import Event
+if sys.version_info >= (3, 12):
+    from typing import override
+else:
+    from typing_extensions import override
+
+if TYPE_CHECKING:
+    from broadcaster._base import Event
 
 
-class BroadcastBackend:
-    def __init__(self, url: str) -> None:
-        raise NotImplementedError()
+__all__ = ["BroadcastBackend", "override"]
 
+
+class BroadcastBackend(ABC):
+    """A transport carrying events for the channels of a Broadcast instance."""
+
+    @abstractmethod
     async def connect(self) -> None:
-        raise NotImplementedError()
+        """Open the broker connection."""
 
+    @abstractmethod
     async def disconnect(self) -> None:
-        raise NotImplementedError()
+        """Close the broker connection."""
 
-    async def subscribe(self, group: str) -> None:
-        raise NotImplementedError()
+    @abstractmethod
+    async def subscribe(self, channel: str) -> None:
+        """Start receiving messages on a channel."""
 
-    async def unsubscribe(self, group: str) -> None:
-        raise NotImplementedError()
+    @abstractmethod
+    async def unsubscribe(self, channel: str) -> None:
+        """Stop receiving messages on a channel."""
 
-    async def publish(self, channel: str, message: Any) -> None:
-        raise NotImplementedError()
+    @abstractmethod
+    async def publish(self, channel: str, message: str) -> None:
+        """Send a message to the channel."""
 
-    async def next_published(self) -> Event:
-        raise NotImplementedError()
+    @abstractmethod
+    async def next_published(self) -> "Event | None":
+        """Return the next event or None when the subscriber connection ends."""

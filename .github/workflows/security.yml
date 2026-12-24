@@ -1,0 +1,201 @@
+name: Security checks
+
+on:
+  workflow_call:
+    inputs:
+      weekly:
+        description: Save reports and alert on findings instead of blocking the weekly scan
+        type: boolean
+        default: false
+    outputs:
+      python:
+        value: ${{ jobs.python.outputs.result }}
+      trivy:
+        value: ${{ jobs.trivy.outputs.result }}
+      audit:
+        value: ${{ jobs.audit.outputs.result }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+jobs:
+  python:
+    outputs:
+      result: ${{ job.status }}
+    name: Audit locked Python packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: package.json
+          package-manager-cache: false
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version-file: uv.lock
+          require-checksums: true
+          # uv 0.13.17 for x86_64-unknown-linux-gnu. Refresh with uv.lock.
+          checksum: aed32e5d7f83da8d91dc5cd266791282eb2c4d0393ae825d26786d1cf72ac55c
+          python-version: '3.14'
+          enable-cache: false
+      - name: Install the locked environment
+        run: uv sync --locked --all-extras
+      - name: Check locked dependencies for advisories
+        env:
+          WEEKLY: ${{ inputs.weekly }}
+        run: |
+          set -euo pipefail
+          status=0
+          report="${RUNNER_TEMP}/python.json"
+          bash .github/scripts/audit.sh "${report}" || status=$?
+          if [[ $WEEKLY != true ]] || ((status > 1)); then
+            exit "$status"
+          fi
+      - name: Save the dependency report
+        if: inputs.weekly
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-audit
+          path: ${{ runner.temp }}/python.json
+          if-no-files-found: error
+          retention-days: 1
+
+  trivy:
+    outputs:
+      result: ${{ job.status }}
+    name: Scan lockfiles and consumer dependency ranges
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: package.json
+          package-manager-cache: false
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version-file: uv.lock
+          require-checksums: true
+          # uv 0.13.17 for x86_64-unknown-linux-gnu. Refresh with uv.lock.
+          checksum: aed32e5d7f83da8d91dc5cd266791282eb2c4d0393ae825d26786d1cf72ac55c
+          python-version: '3.14'
+          enable-cache: false
+      - name: Set up Trivy
+        run: bash .github/scripts/install-scanner.sh trivy
+      - name: Check lockfiles and published ranges
+        env:
+          WEEKLY: ${{ inputs.weekly }}
+        run: |
+          set -euo pipefail
+          status=0
+          report="${RUNNER_TEMP}/trivy.json"
+          bash .github/scripts/trivy.sh "${report}" || status=$?
+          if [[ $WEEKLY != true ]] || ((status > 1)); then
+            exit "$status"
+          fi
+      - name: Save the dependency report
+        if: inputs.weekly
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-audit
+          path: ${{ runner.temp }}/trivy.json
+          if-no-files-found: error
+          retention-days: 1
+
+  audit:
+    outputs:
+      result: ${{ job.status }}
+    name: Audit tooling dependencies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: package.json
+          package-manager-cache: false
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        env:
+          npm_config_ignore_scripts: 'true'
+        with:
+          run_install: false
+          package_json_file: package.json
+      - name: Check the lockfile for advisories
+        env:
+          WEEKLY: ${{ inputs.weekly }}
+        run: |
+          set -euo pipefail
+          status=0
+          report="${RUNNER_TEMP}/audit.json"
+          pnpm audit --audit-level=low --json >"${report}" || status=$?
+          scan=0
+          node .github/scripts/pnpm-audit.ts "${report}" "${status}" || scan=$?
+          if [[ $WEEKLY != true ]] || ((scan > 1)); then
+            exit "$scan"
+          fi
+      - name: Save the dependency report
+        if: inputs.weekly
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dependency-audit
+          path: ${{ runner.temp }}/audit.json
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Check workflow code and render notification cases offline
+        if: ${{ !inputs.weekly }}
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm run check
+          pnpm test
+
+  secrets:
+    name: Check for secrets
+    if: ${{ !inputs.weekly }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out the full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install Gitleaks
+        run: bash .github/scripts/install-scanner.sh gitleaks
+      - name: Scan incoming commits
+        if: github.event_name != 'release'
+        env:
+          SCAN_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          SCAN_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: bash .github/scripts/scan-commits.sh
+      - name: Scan all commits before releasing
+        if: github.event_name == 'release'
+        id: scan
+        run: bash .github/scripts/scan-history.sh
+      - name: Block release on possible secrets
+        if: github.event_name == 'release' && steps.scan.outputs.findings != '0'
+        run: |
+          set -euo pipefail
+          echo "::error::Review potential secrets locally with gitleaks git --redact."
+          exit 1
