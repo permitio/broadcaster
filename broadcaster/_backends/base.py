@@ -26,11 +26,11 @@ class BroadcastBackend(ABC):
         """Close the broker connection. Also called after connect() failed."""
 
     @abstractmethod
-    async def subscribe(self, channel: str) -> None:
+    async def subscribe(self, channel: str, /) -> None:
         """Start receiving messages on a channel."""
 
     @abstractmethod
-    async def unsubscribe(self, channel: str) -> None:
+    async def unsubscribe(self, channel: str, /) -> None:
         """Stop receiving messages on a channel."""
 
     @abstractmethod
