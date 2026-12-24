@@ -61,7 +61,8 @@ The default unit tests and chat run without Docker.
 
 `memory://` shares events within one `Broadcast` instance. For multiple workers or
 services, install the driver for a shared broker and pass its URL to `Broadcast`.
-For example, `uv add 'permit-broadcaster[redis]'` installs Redis support.
+For example, `uv add 'permit-broadcaster[redis]'` installs Redis support. Every instance
+that subscribes to a channel gets its messages, except [with Pulsar](#pulsar).
 
 | Backend | Extra | Local URL |
 | --- | --- | --- |
@@ -150,6 +151,20 @@ arrive. A missing topic is created if the brokers allow it (`auto.create.topics.
 Otherwise `subscribe()` fails after 40 seconds. A message that is not UTF-8 text is skipped.
 
 See the [aiokafka API][aiokafka] for the underlying client options.
+
+### Pulsar
+
+Pulsar shares the messages of a channel out. Each message reaches one of the `Broadcast`
+instances that subscribe to the channel, not all of them, because they use one Pulsar
+subscription, `broadcast_subscription_<channel>`. Choose another backend to reach every
+worker or service.
+
+Pulsar keeps that subscription. Messages published while nobody listens go to the next
+subscriber, and a message can arrive twice after a reconnect.
+
+The backend connects without TLS or authentication, and uses only the host and port of the
+URL. `connect()` does not contact the broker. The first `subscribe()` or `publish()` does,
+and fails after 30 seconds if there is no answer.
 
 ## Handle an interrupted subscription
 
