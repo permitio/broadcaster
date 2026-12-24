@@ -223,7 +223,7 @@ async def test_disconnect_ends_every_publish_and_opens_nothing_again(server: Red
         results = await within(asyncio.gather(*publishing, return_exceptions=True))
     finally:
         server.unpause()
-    assert [type(result) for result in results] == [RedisConnectionError] * 3
+    assert [type(result) for result in results] == [BroadcastDisconnected] * 3
 
 
 async def test_disconnect_lets_a_publish_in_progress_finish(server: RedisServer) -> None:
@@ -234,7 +234,7 @@ async def test_disconnect_lets_a_publish_in_progress_finish(server: RedisServer)
         await asyncio.sleep(0)
         await within(broadcast.disconnect())
         results = await within(asyncio.gather(*publishing, return_exceptions=True))
-        assert [type(result) for result in results] == [type(None)] + [RedisConnectionError] * 2
+        assert [type(result) for result in results] == [type(None)] + [BroadcastDisconnected] * 2
         assert await receive(subscriber, 1) == ["0"]
 
 
