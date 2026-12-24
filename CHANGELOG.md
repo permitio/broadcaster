@@ -24,7 +24,8 @@ See the [upgrade guide](MIGRATION.md) for what to check before you upgrade.
   from `subscribe()` once the topic is assigned. Refuse credentials in the URL.
 - Kafka, Pulsar and Redis: skip messages that are not UTF-8 text.
 - Pulsar: end subscribers when a receiver fails. Start each connection with an empty queue.
-- Type subscribers as async iterators of `Event`, and export `Unsubscribed`.
+- Type subscribers as async iterators of `Event`, and export `Subscriber` and
+  `Unsubscribed`.
 - Build with `uv_build` from `pyproject.toml` instead of `setup.py`.
 
 ## 0.2.7

@@ -6,7 +6,7 @@ from typing import assert_type
 
 import pytest
 
-from broadcaster import Broadcast, Event
+from broadcaster import Broadcast, Event, Subscriber
 from broadcaster._backends.base import BroadcastBackend, override
 
 
@@ -49,6 +49,10 @@ class CustomBroadcast(Broadcast):
         self._backend = QueueBackend()
 
 
+async def next_message(subscriber: Subscriber) -> str:
+    return (await subscriber.get()).message
+
+
 async def first_message(events: AsyncIterable[Event]) -> str:
     async for event in events:
         assert_type(event, Event)
@@ -65,8 +69,9 @@ async def test_an_application_uses_a_broadcast_with_its_types(
         await bus.publish(channel="a", message="1")
         await bus.publish("a", "2")
         assert await first_message(subscriber) == "1"
-        event = assert_type(await subscriber.get(), Event)
-        assert (event.channel, event.message) == ("a", "2")
+        assert await next_message(subscriber) == "2"
+        await bus.publish("a", "3")
+        assert assert_type(await subscriber.get(), Event) == Event("a", "3")
 
 
 async def test_entering_a_subclass_keeps_its_type() -> None:
