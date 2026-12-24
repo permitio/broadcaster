@@ -217,6 +217,7 @@ class PostgresBackend(BroadcastBackend):
         conn = await self._pool.acquire()
         self._listen_queue: asyncio.Queue[Event | None] = asyncio.Queue()
         self._conn_lock = asyncio.Lock()
+        self._listened = False
         conn.add_termination_listener(self._termination_listener)
         self._conn = conn
 
@@ -233,8 +234,10 @@ class PostgresBackend(BroadcastBackend):
             return
         try:
             async with asyncio.timeout(RELEASE_TIMEOUT), self._conn_lock:
-                # asyncpg warns of a connection that is released while it listens.
-                await conn.reset()
+                if self._listened:
+                    # asyncpg warns of a connection that is released while it listens. One
+                    # that only published is reset once, by the pool.
+                    await conn.reset()
             await self._pool.release(conn, timeout=RELEASE_TIMEOUT)
         except (OSError, asyncpg.InterfaceError, asyncpg.PostgresError) as exc:
             with contextlib.suppress(asyncpg.InterfaceError):  # asyncpg closed it already
@@ -270,6 +273,7 @@ class PostgresBackend(BroadcastBackend):
                 f"A Postgres channel name has at most {MAX_CHANNEL_BYTES} bytes, got {channel!r}"
             )
         async with self._exclusive_connection() as conn:
+            self._listened = True
             await conn.add_listener(channel, self._listener)
 
     @override

@@ -438,6 +438,23 @@ async def test_disconnect_lets_a_publish_in_progress_finish(
     assert not caplog.records
 
 
+async def test_a_broadcast_that_only_published_resets_its_connection_once(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    resets = 0
+    reset = asyncpg.Connection.reset
+
+    async def counted_reset(conn: asyncpg.Connection, *, timeout: float | None = None) -> None:  # noqa: ASYNC109 - the signature of asyncpg.
+        nonlocal resets
+        resets += 1
+        await reset(conn, timeout=timeout)
+
+    monkeypatch.setattr(asyncpg.Connection, "reset", counted_reset)
+    async with Broadcast(database.url) as broadcast:
+        await broadcast.publish("chatroom", "hello")
+    assert resets == 1
+
+
 async def test_disconnect_with_subscribers_gives_the_connection_back(
     database: Database, caplog: pytest.LogCaptureFixture
 ) -> None:
