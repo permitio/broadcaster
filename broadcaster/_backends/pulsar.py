@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import logging
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 from urllib.parse import ParseResult, urlparse
 
 import pulsar
@@ -31,10 +32,16 @@ def _failed(opening: asyncio.Task[pulsar.Producer] | asyncio.Task[pulsar.Consume
     return opening.done() and (opening.cancelled() or opening.exception() is not None)
 
 
+async def _wait_for(task: asyncio.Task[Any]) -> None:
+    # asyncio cannot wait for a task that an earlier event loop has done.
+    if not task.done():
+        await asyncio.wait({task})
+
+
 async def _close_when_open(
     opening: asyncio.Task[pulsar.Producer] | asyncio.Task[pulsar.Consumer],
 ) -> None:
-    await asyncio.wait({opening})
+    await _wait_for(opening)
     if not _failed(opening):
         await _close(opening.result())
 
@@ -49,7 +56,6 @@ class PulsarBackend(BroadcastBackend):
         self._max_queue_size = max_queue_size
         self._client: pulsar.Client | None = None
         self._producers: dict[str, asyncio.Task[pulsar.Producer]] = {}
-        self._consumers: dict[str, pulsar.Consumer] = {}
         self._receiver_tasks: dict[str, asyncio.Task[None]] = {}
         # asyncio itself keeps no task alive.
         self._closing: set[asyncio.Task[None]] = set()
@@ -69,7 +75,7 @@ class PulsarBackend(BroadcastBackend):
             return
         client, self._client = self._client, None
         producers, self._producers = self._producers, {}
-        for channel in tuple(self._consumers):
+        for channel in tuple(self._receiver_tasks):
             await self.unsubscribe(channel)
         for creating in producers.values():
             if creating.done():
@@ -77,14 +83,14 @@ class PulsarBackend(BroadcastBackend):
         # Also ends what still waits for the broker.
         await _close(client)
         for creating in producers.values():
-            await asyncio.wait({creating})
+            await _wait_for(creating)
             _failed(creating)  # Retrieves its error, which asyncio would log otherwise.
 
     @override
     async def subscribe(self, channel: str) -> None:
         if self._client is None:
             raise RuntimeError("Not connected to Pulsar broker")
-        if channel in self._consumers:
+        if channel in self._receiver_tasks:
             return
 
         opening = asyncio.create_task(
@@ -103,19 +109,16 @@ class PulsarBackend(BroadcastBackend):
             self._closing.add(closing)
             closing.add_done_callback(self._closing.discard)
             raise
-        self._consumers[channel] = consumer = opening.result()
-        self._receiver_tasks[channel] = asyncio.create_task(self._receiver(channel, consumer))
+        self._receiver_tasks[channel] = asyncio.create_task(
+            self._receiver(channel, opening.result())
+        )
 
     @override
     async def unsubscribe(self, channel: str) -> None:
-        if channel not in self._consumers:
-            return
-        task = self._receiver_tasks.pop(channel)
-        task.cancel()
-        try:
-            await _close(self._consumers.pop(channel))
-        finally:
-            await asyncio.gather(task, return_exceptions=True)
+        task = self._receiver_tasks.pop(channel, None)
+        if task is not None:
+            task.cancel()
+            await _wait_for(task)
 
     @override
     async def publish(self, channel: str, message: str) -> None:
@@ -148,7 +151,7 @@ class PulsarBackend(BroadcastBackend):
         return item
 
     async def _receiver(self, channel: str, consumer: pulsar.Consumer) -> None:
-        """Pass the messages of a channel on to next_published().
+        """Pass the messages of a channel on to next_published(), and close the consumer.
 
         The Pulsar client reconnects by itself, so an error here means that the consumer
         is of no more use. It is passed on too, and ends every subscriber.
@@ -170,4 +173,7 @@ class PulsarBackend(BroadcastBackend):
         except Exception as exc:  # noqa: BLE001 - the driver's errors have no common base.
             await self._shared_queue.put(exc)
         finally:
+            # Ends the receive() that a cancelled receiver leaves behind. Python would wait
+            # for its thread before it exits.
+            await _close(consumer)
             thread.shutdown(wait=False)

@@ -142,6 +142,26 @@ async def test_leaving_a_channel_closes_its_consumer_quietly(
     assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
 
 
+def test_an_event_loop_that_ends_without_a_disconnect_leaves_no_thread_waiting(
+    client: FakeClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    broadcast = Broadcast("pulsar://localhost")
+    subscription = broadcast.subscribe("one")
+
+    async def run() -> None:
+        await broadcast.connect()
+        await subscription.__aenter__()
+        await broadcast.publish("one", "so that the consumer waits for the next one")
+        await asyncio.sleep(0.05)
+
+    asyncio.run(run())
+    # Only this ends the receive() of its thread, which Python waits for when it exits.
+    assert client.consumers["one"].closed
+    asyncio.run(broadcast.disconnect())
+    assert client.closed
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
 async def test_a_failed_connect_is_left_to_the_caller(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
