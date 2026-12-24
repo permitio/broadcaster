@@ -69,6 +69,11 @@ test('CI runs on all PRs and checks every job that can run on them', () => {
 
 test('CI tests each Python against the brokers, and the oldest drivers', () => {
   const { strategy, steps } = validation.jobs['test'] ?? {};
+  const declared = readFileSync('pyproject.toml', 'utf8').matchAll(/Python :: (3\.\d+)"/gu);
+  assert.deepEqual(
+    Array.from(declared, ([, version]) => version),
+    ['3.11', '3.12', '3.13', '3.14', '3.15'],
+  );
   assert.deepEqual(strategy?.matrix.python, ['3.11', '3.12', '3.13', '3.14', '3.15']);
   assert.deepEqual(strategy.matrix.include, [{ python: '3.11', resolution: 'lowest-direct' }]);
   const start = steps?.find((step) => step.run?.endsWith('scripts/start'));
