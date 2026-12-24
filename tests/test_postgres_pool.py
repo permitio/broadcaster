@@ -193,9 +193,7 @@ async def test_disconnect_during_a_burst_of_publishes(database: Database) -> Non
     await broadcast.disconnect()
     errors = [error for error in await publishing if error is not None]
     assert errors
-    assert all(
-        isinstance(error, (asyncpg.InterfaceError, asyncpg.PostgresError)) for error in errors
-    )
+    assert all(isinstance(error, BroadcastDisconnected) for error in errors)
     # The interrupted connection is replaced, not handed to the next Broadcast.
     assert await _round_trip(database.url) == ["hello"]
 
@@ -362,7 +360,7 @@ async def test_disconnect_does_not_wait_for_a_silent_server(
     publishing = asyncio.create_task(broadcast.publish("chatroom", "lost"))
     await asyncio.sleep(0.1)
     await within(broadcast.disconnect())
-    with pytest.raises((OSError, asyncpg.PostgresError, asyncpg.InterfaceError)):
+    with pytest.raises(BroadcastDisconnected):
         await within(publishing)
 
 
@@ -435,7 +433,7 @@ async def test_disconnect_lets_a_publish_in_progress_finish(
     first, *waiting = await within(asyncio.gather(*publishing, return_exceptions=True))
     assert first is None
     for result in waiting:
-        assert result is None or isinstance(result, asyncpg.InterfaceError)
+        assert result is None or isinstance(result, BroadcastDisconnected)
     assert await database.connection_ids() == before
     assert not caplog.records
 
@@ -545,6 +543,20 @@ async def test_a_broadcast_connects_again_after_it_lost_its_connection(database:
     async with broadcast.subscribe("chatroom") as subscriber:
         await broadcast.publish("chatroom", "hello")
         assert await receive(subscriber, 1) == ["hello"]
+    await broadcast.disconnect()
+
+
+async def test_publishing_alone_says_that_the_connection_is_lost(database: Database) -> None:
+    broadcast = Broadcast(database.url)
+    await broadcast.connect()
+    await broadcast.publish("chatroom", "before")
+    await database.kill_connections()
+    await database.wait_for_connection_count(0)
+    with pytest.raises(BroadcastDisconnected, match="connect again") as raised:
+        await broadcast.publish("chatroom", "lost")
+    assert isinstance(raised.value.__cause__, asyncpg.InterfaceError)
+    await broadcast.connect()
+    await broadcast.publish("chatroom", "after")
     await broadcast.disconnect()
 
 

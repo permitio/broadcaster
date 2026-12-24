@@ -245,11 +245,20 @@ class Broadcast:
             BroadcastDisconnected: The broadcast is not connected, or it had subscribers
                 and its listener has ended. A broadcast that only ever published does
                 not need its listener, and goes on for as long as the backend can publish.
+            Exception: The error of the broker's driver, when the broker did not take the
+                message.
         """
         connection = self._connected()
         if connection.had_subscribers:
             connection.check_listening()
-        await self._backend.publish(channel, message)
+        try:
+            await self._backend.publish(channel, message)
+        except Exception as error:
+            if connection.ended:
+                raise BroadcastDisconnected(
+                    "The broadcast is no longer connected; connect again"
+                ) from error
+            raise
 
     @asynccontextmanager
     async def subscribe(self, channel: str) -> AsyncGenerator[Subscriber]:
