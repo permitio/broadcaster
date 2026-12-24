@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 from broadcaster._backends.base import override
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Coroutine
+    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine
     from types import TracebackType
 
     from broadcaster._backends.base import BroadcastBackend
@@ -60,30 +60,46 @@ def _scheme_of(url: str) -> str:
     raise ValueError("The broadcast URL is not valid")
 
 
-def _backend_for(url: str) -> BroadcastBackend:
+def _backend_class(scheme: str) -> Callable[[str], BroadcastBackend]:
     """Import only the optional driver selected by the URL."""
-    scheme = _scheme_of(url)
     if scheme in ("redis", "rediss"):
         from broadcaster._backends.redis import RedisBackend
 
-        return RedisBackend(url)
+        return RedisBackend
     if scheme in ("postgres", "postgresql"):
         from broadcaster._backends.postgres import PostgresBackend
 
-        return PostgresBackend(url)
+        return PostgresBackend
     if scheme == "kafka":
         from broadcaster._backends.kafka import KafkaBackend
 
-        return KafkaBackend(url)
+        return KafkaBackend
     if scheme == "memory":
         from broadcaster._backends.memory import MemoryBackend
 
-        return MemoryBackend(url)
+        return MemoryBackend
     if scheme == "pulsar":
         from broadcaster._backends.pulsar import PulsarBackend
 
-        return PulsarBackend(url)
-    raise ValueError(f"Unsupported backend: {scheme}")
+        return PulsarBackend
+    raise ValueError(
+        f"Unsupported backend: {scheme!r}. The URL has to start with redis, rediss, postgres, "
+        "postgresql, kafka, pulsar or memory, followed by ://"
+    )
+
+
+def _backend_for(url: str) -> BroadcastBackend:
+    scheme = _scheme_of(url)
+    try:
+        backend_class = _backend_class(scheme)
+    except ModuleNotFoundError as error:
+        extra = {"rediss": "redis", "postgresql": "postgres"}.get(scheme, scheme)
+        raise ModuleNotFoundError(
+            f"The driver for {scheme}:// URLs is not installed: {error}. "
+            f"Install permit-broadcaster[{extra}]",
+            name=error.name,
+        ) from error
+    return backend_class(url)
 
 
 class Broadcast:

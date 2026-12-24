@@ -10,7 +10,7 @@ from broadcaster._base import Unsubscribed
 
 
 def test_unsupported_backend() -> None:
-    with pytest.raises(ValueError, match=r"^Unsupported backend: unknown$"):
+    with pytest.raises(ValueError, match=r"Unsupported backend: 'unknown'.* redis, .* memory"):
         Broadcast("unknown://user:example@localhost")
 
 
