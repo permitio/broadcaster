@@ -118,7 +118,8 @@ class Broadcast:
 
     # On the class, for subclasses that set up their own backend without calling __init__.
     _connection: _Connection | None = None
-    _connect_lock: asyncio.Lock | None = None
+    _loop: asyncio.AbstractEventLoop | None = None
+    _connect_lock: asyncio.Lock
     _release_task: asyncio.Task[None] | None = None
 
     def __init__(self, url: str) -> None:
@@ -144,10 +145,13 @@ class Broadcast:
 
         Does nothing when the broadcast is connected already. Once the listener has
         ended, it releases the old connection and opens a new one; the subscribers of
-        the old connection have ended and are not moved to the new one.
+        the old connection have ended and are not moved to the new one. The same goes for
+        a connection whose event loop has closed.
+
+        Raises:
+            RuntimeError: The broadcast is connected in another event loop that is open.
         """
-        if self._connect_lock is None:
-            self._connect_lock = asyncio.Lock()
+        self._enter_loop()
         async with self._connect_lock:
             if self._connection is not None:
                 if not self._connection.ended:
@@ -170,16 +174,31 @@ class Broadcast:
         Does nothing when the broadcast is not connected. The backend is released even
         when the caller is cancelled meanwhile. An error that ended the listener is not
         raised here: it was logged, and the subscribers got it.
+
+        Raises:
+            RuntimeError: The broadcast is connected in another event loop that is open.
         """
+        self._enter_loop()
         connection, self._connection = self._connection, None
         if connection is None:
             return
         connection.end(None)
         await self._release(connection)
 
+    def _enter_loop(self) -> None:
+        """Leave behind the lock and the task of an earlier event loop."""
+        loop = asyncio.get_running_loop()
+        if self._loop is loop:
+            return
+        if self._connection is not None:
+            self._connection.check_loop()
+        self._loop = loop
+        self._connect_lock = asyncio.Lock()
+        self._release_task = None
+
     async def _release(self, connection: _Connection | None) -> None:
         async def release() -> None:
-            if connection is not None:
+            if connection is not None and not connection.loop.is_closed():
                 connection.listener_task.cancel()
                 await asyncio.wait({connection.listener_task, *connection.updates})
             await self._backend.disconnect()
@@ -209,6 +228,9 @@ class Broadcast:
     def _connected(self) -> _Connection:
         if self._connection is None:
             raise BroadcastDisconnected("The broadcast is not connected: call connect() first")
+        self._connection.check_loop()
+        if self._connection.loop.is_closed():
+            raise BroadcastDisconnected("The event loop of the connection is closed; connect again")
         return self._connection
 
     async def publish(self, channel: str, message: str) -> None:
@@ -282,6 +304,7 @@ class _Connection:
     listener_task: asyncio.Task[None]
 
     def __init__(self) -> None:
+        self.loop = asyncio.get_running_loop()
         self.queues: dict[str, set[_Queue]] = {}
         # The channels that the backend was asked for, and whether it subscribed to them. One
         # that it did not is unsubscribed too, because the broker may have subscribed to it.
@@ -291,14 +314,18 @@ class _Connection:
         self.update_lock = asyncio.Lock()
         self.updates: set[asyncio.Task[None]] = set()
         self.had_subscribers = False
-        self.ended = False
+        self._ended = False
         self.error: Exception | None = None
+
+    @property
+    def ended(self) -> bool:
+        return self._ended or self.loop.is_closed()
 
     def end(self, error: Exception | None) -> None:
         """End every subscriber, with ``error`` if there is one. Only the first call counts."""
         if self.ended:
             return
-        self.ended = True
+        self._ended = True
         self.error = error
         for queues in self.queues.values():
             for queue in queues:
@@ -320,6 +347,12 @@ class _Connection:
             raise
         if not (self.ended and task.cancelled()):
             task.result()
+
+    def check_loop(self) -> None:
+        if not self.loop.is_closed() and self.loop is not asyncio.get_running_loop():
+            raise RuntimeError(
+                "The broadcast is connected in another event loop: make one for each event loop"
+            )
 
     def check_listening(self) -> None:
         if self.ended:

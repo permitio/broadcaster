@@ -3,7 +3,7 @@
 import asyncio
 import gc
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 
 import pytest
 
@@ -683,3 +683,78 @@ async def test_broadcast_reused_across_event_loops() -> None:
     loop = asyncio.get_running_loop()
     for _ in range(2):
         assert await loop.run_in_executor(None, lambda: asyncio.run(run())) == "hi"
+
+
+# --- event loops -------------------------------------------------------------------
+
+
+async def exchange(broadcast: Broadcast) -> str:
+    async with broadcast.subscribe("a") as subscriber:
+        await broadcast.publish("a", "hi")
+        return (await within(subscriber.get())).message
+
+
+def test_concurrent_connects_in_one_event_loop_after_another() -> None:
+    broadcast, backend = make_broadcast()
+
+    async def run() -> str:
+        await asyncio.gather(broadcast.connect(), broadcast.connect())
+        try:
+            return await exchange(broadcast)
+        finally:
+            await broadcast.disconnect()
+
+    assert [asyncio.run(run()) for _ in range(2)] == ["hi", "hi"]
+    assert backend.connections == 0
+
+
+@pytest.mark.parametrize("cancel_tasks", [True, False])
+def test_connect_replaces_a_connection_whose_event_loop_closed(*, cancel_tasks: bool) -> None:
+    broadcast, backend = make_broadcast()
+    if cancel_tasks:
+        asyncio.run(broadcast.connect())
+    else:
+        loop = asyncio.new_event_loop()
+        loop.run_until_complete(broadcast.connect())
+        loop.close()
+
+    async def run() -> str:
+        with pytest.raises(BroadcastDisconnected):
+            await broadcast.publish("a", "nobody is connected")
+        await broadcast.connect()
+        return await exchange(broadcast)
+
+    assert asyncio.run(run()) == "hi"
+    assert backend.calls[:3] == ["connect", "disconnect", "connect"]
+    # asyncio logs the task that the closed loop left behind: here, not in a later test.
+    gc.collect()
+
+
+def test_disconnect_releases_the_backend_of_a_closed_event_loop() -> None:
+    broadcast, backend = make_broadcast()
+    asyncio.run(broadcast.connect())
+    asyncio.run(broadcast.disconnect())
+    assert backend.calls == ["connect", "disconnect"]
+
+
+async def test_a_second_running_event_loop_is_refused() -> None:
+    broadcast, backend = make_broadcast()
+
+    async def subscribe() -> None:
+        async with broadcast.subscribe("a"):
+            pass
+
+    def in_another_loop(use: Callable[[], Coroutine[None, None, None]]) -> None:
+        with pytest.raises(RuntimeError, match="another event loop"):
+            asyncio.run(use())
+
+    async with broadcast:
+        for use in (
+            broadcast.connect,
+            broadcast.disconnect,
+            subscribe,
+            lambda: broadcast.publish("a", "1"),
+        ):
+            await asyncio.to_thread(in_another_loop, use)
+        assert await exchange(broadcast) == "hi"
+    assert backend.connections == 0
