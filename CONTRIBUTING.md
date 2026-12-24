@@ -62,7 +62,11 @@ To focus on one service, start it by name, for example `scripts/start redis`. Ru
 `scripts/test -m 'integration and redis'`. If a host port is taken, change both the Compose
 port and test URL **before** starting the service. For example, set
 `BROADCASTER_REDIS_PORT=16379` and `BROADCASTER_REDIS_URL=redis://127.0.0.1:16379` in the
-environment. The other service names are `KAFKA`, `POSTGRES` and `PULSAR`.
+environment. The other service names are `KAFKA`, `POSTGRES` and `PULSAR`. The PostgreSQL URL
+needs the user, password and database in `docker-compose.yaml`.
+
+The Redis tests also start and remove containers of their own, and make certificates with the
+`openssl` command.
 
 ## Submit a change
 

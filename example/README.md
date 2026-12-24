@@ -35,7 +35,9 @@ BROADCAST_URL=redis://localhost:6379 \
 
 Repeat the two-tab test. After stopping Uvicorn, run `docker compose down` in the same
 shell to stop the demo broker. To use a different service, set `BROADCAST_URL` to its
-[backend URL](../README.md#choose-a-backend) before starting Uvicorn.
+[backend URL](../README.md#choose-a-backend) before starting Uvicorn. For PostgreSQL from
+Docker Compose that is `postgres://postgres:postgres@localhost:5432/broadcaster`. With Pulsar,
+run one worker, because [each message reaches only one](../README.md#pulsar).
 
 ## How it works
 
