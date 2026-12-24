@@ -199,6 +199,9 @@ partitioned or a `non-persistent://` topic, messages published meanwhile can be 
 can also be missing after an interruption of a few minutes, because Pulsar may delete what no
 subscription needs. Set a retention policy on the namespace to keep messages longer.
 
+Each channel takes about 0.1 seconds to subscribe to, one after the other, and one thread
+while it is open.
+
 The backend connects without TLS or authentication, and uses only the host and port of the
 URL. Credentials, a query or a fragment in it raise `ValueError`. `connect()` does not contact
 the broker. The first `subscribe()` or `publish()` does, and fails within 30 seconds if there
@@ -242,6 +245,13 @@ each call.
 Kafka keeps the order within a partition. Each call uses one partition, chosen at random, so
 the order between calls holds only in a topic with one partition. Many small calls at the same
 time are slower than `publish()`, whose messages share batches.
+
+## Keep up with the messages
+
+Messages wait in memory until their subscriber reads them, without a limit. Subscribers of one
+`Broadcast` share the text of a message. Read quickly and hand slow work to a task or a queue
+with a limit of your own, or memory use grows for as long as messages arrive faster than you
+read them.
 
 ## Handle an interrupted subscription
 
