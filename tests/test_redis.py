@@ -7,7 +7,7 @@ from redis.asyncio.client import PubSub
 from redis.asyncio.connection import SSLConnection
 from redis.exceptions import ConnectionError as RedisConnectionError
 
-from broadcaster import Broadcast
+from broadcaster import Broadcast, BroadcastDisconnected
 from broadcaster._backends.redis import RedisBackend
 from broadcaster._base import Unsubscribed
 
@@ -61,7 +61,7 @@ async def test_redis_connection_loss_ends_all_subscriptions() -> None:
                 await first.get()
             assert [event async for event in second] == []
 
-            with pytest.raises(Unsubscribed):
+            with pytest.raises(BroadcastDisconnected):
                 async with broadcast.subscribe("lost"):
                     pytest.fail("Subscription unexpectedly succeeded after socket loss")
 

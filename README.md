@@ -111,10 +111,42 @@ See the [aiokafka API][aiokafka] for the underlying client options.
 
 ## Handle an interrupted subscription
 
-When the Redis or PostgreSQL listener detects a lost connection, the subscriber drains
-queued events. Then `async for` ends and `get()` raises `Unsubscribed`. Reconnect,
-subscribe again and refresh application state from its source of truth. Broadcaster
-does not replay events missed during the gap.
+A `Broadcast` does not reconnect by itself. When it stops receiving events, every
+subscriber gets its queued events first and then ends.
+
+- The broker connection closed. `async for` finishes and `get()` raises `Unsubscribed`.
+- The backend failed. Both raise `BroadcastDisconnected` with the backend's error as its
+  `__cause__`. The error is logged once, by its type.
+
+From then on `subscribe()` raises `BroadcastDisconnected`, and so does `publish()` if the
+`Broadcast` had subscribers. One that only publishes goes on for as long as its backend can.
+Call `connect()` again or make a new `Broadcast`, subscribe again and refresh application
+state from its source of truth. Broadcaster does not replay events missed during the gap.
+
+```python
+import asyncio
+import sys
+
+from broadcaster import Broadcast
+
+URL = "postgres://localhost:5432/broadcaster"
+
+
+async def listen() -> None:
+    """Print orders and connect again after every interruption."""
+    while True:
+        try:
+            async with Broadcast(URL) as bus, bus.subscribe("orders") as inbox:
+                async for event in inbox:
+                    sys.stdout.write(f"{event.message}\n")
+        except OSError as error:  # BroadcastDisconnected is a ConnectionError.
+            sys.stderr.write(f"Disconnected: {error!r}\n")
+        await asyncio.sleep(1)
+```
+
+`connect()` raises the errors of the broker's driver, and not all of them are `OSError`s.
+Those of redis-py are not, for example. `disconnect()` ends every subscriber and releases
+the backend. It does not raise the error that ended the subscribers a second time.
 
 ## Project information
 

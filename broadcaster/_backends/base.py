@@ -23,7 +23,7 @@ class BroadcastBackend(ABC):
 
     @abstractmethod
     async def disconnect(self) -> None:
-        """Close the broker connection."""
+        """Close the broker connection. Also called after connect() failed."""
 
     @abstractmethod
     async def subscribe(self, channel: str) -> None:
@@ -39,4 +39,8 @@ class BroadcastBackend(ABC):
 
     @abstractmethod
     async def next_published(self) -> "Event | None":
-        """Return the next event or None when the subscriber connection ends."""
+        """Wait for the next event of any subscribed channel.
+
+        None says that the connection is closed; an error, that the backend failed. Both
+        end every subscriber.
+        """
