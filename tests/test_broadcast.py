@@ -61,6 +61,8 @@ async def test_a_broadcast_works_again_after_a_disconnect_with_subscribers(
             await within(broadcast.disconnect(), 20)
             with pytest.raises(Unsubscribed):
                 await within(subscriber.get())
+        async with Broadcast(url) as other:
+            await other.publish(channel, "sent while nobody was connected")
     ours = [r for r in caplog.records if r.name.startswith("broadcaster")]
     assert [r.getMessage() for r in ours if r.levelno >= logging.WARNING] == []
 
