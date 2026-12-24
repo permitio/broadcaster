@@ -22,6 +22,7 @@ needs_pulsar = [pytest.mark.integration, pytest.mark.pulsar]
         "postgres://alice:12#hunter@localhost/db",
         "postgres://alice:hunter@2@localhost/db",
         "postgres://alice:hunter2@one:5432,two:port/db",
+        "postgresql+asyncpg://alice:hunter#2@localhost/db",
         pytest.param("pulsar://alice:hunter/2@localhost", marks=needs_pulsar),
         pytest.param("pulsar://alice:12/hunter@localhost", marks=needs_pulsar),
         pytest.param("pulsar://alice:hunter2@localhost", marks=needs_pulsar),
@@ -64,6 +65,28 @@ def test_an_unusual_but_valid_url_is_accepted(url: str) -> None:
     Broadcast(url)
 
 
+@pytest.mark.parametrize("scheme", ["postgres", "postgresql"])
+@pytest.mark.parametrize("driver", ["asyncpg", "psycopg", "psycopg2"])
+def test_only_the_sqlalchemy_driver_is_taken_out_of_a_postgres_url(
+    monkeypatch: pytest.MonkeyPatch, scheme: str, driver: str
+) -> None:
+    urls: list[str] = []
+    monkeypatch.setattr("broadcaster._backends.postgres.PostgresBackend", urls.append)
+    rest = "://al%2Bice:p%40+ss@one:5432,two/d%20b?options=-c%20a%3Db+c&host=/x#+f"
+    Broadcast(f"{scheme}+{driver}{rest}")
+    assert urls == [scheme + rest]
+
+
+@pytest.mark.parametrize(
+    "scheme", ["mysql", "mysql+asyncpg", "redis+asyncpg", "postgresql+", "postgresql+a+b"]
+)
+def test_an_unknown_scheme_is_refused(scheme: str) -> None:
+    with pytest.raises(ValueError, match="Unsupported backend") as raised:
+        Broadcast(f"{scheme}://alice:hunter2@localhost/db")
+    assert "alice" not in str(raised.value)
+    assert "hunter2" not in str(raised.value)
+
+
 @pytest.mark.parametrize(
     ("url", "backend", "driver", "extra"),
     [
@@ -71,6 +94,7 @@ def test_an_unusual_but_valid_url_is_accepted(url: str) -> None:
         ("rediss://localhost", "redis", "redis.asyncio", "redis"),
         ("postgres://localhost/db", "postgres", "asyncpg", "postgres"),
         ("postgresql://localhost/db", "postgres", "asyncpg", "postgres"),
+        ("postgresql+psycopg://localhost/db", "postgres", "asyncpg", "postgres"),
         ("kafka://localhost", "kafka", "aiokafka", "kafka"),
         ("pulsar://localhost", "pulsar", "pulsar", "pulsar"),
     ],

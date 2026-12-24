@@ -33,7 +33,8 @@ See the [upgrade guide](MIGRATION.md) for what to check before you upgrade.
   for a connection to be released. Replace idle connections after one is lost. Check a quiet
   connection every 15 seconds, and end subscribers when the server does not answer. End them
   too when the connection closes just as a command starts. Limit how long unacknowledged data
-  waits on Linux. Refuse to subscribe to a channel name of more than 63 bytes.
+  waits on Linux. Refuse to subscribe to a channel name of more than 63 bytes. Accept a
+  SQLAlchemy URL such as `postgresql+psycopg://`, and always connect with asyncpg.
 - Kafka: keep the other channels, and their position, when a channel is added or left, also
   during an outage. Return from `subscribe()` once the topic is assigned. Refuse credentials
   in the URL and channels that are not valid topic names.

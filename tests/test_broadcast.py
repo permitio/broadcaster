@@ -69,12 +69,16 @@ async def test_pulsar(caplog: pytest.LogCaptureFixture) -> None:
 
 @pytest.mark.integration
 @pytest.mark.postgres
-async def test_postgres(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("scheme", ["postgres", "postgres+psycopg", "postgresql+asyncpg"])
+async def test_postgres(monkeypatch: pytest.MonkeyPatch, scheme: str) -> None:
     url = os.getenv(
         "BROADCASTER_POSTGRES_URL", "postgres://postgres:postgres@localhost:5432/broadcaster"
     )
     monkeypatch.setenv("BROADCASTER_PG_MAX_POOL_SIZE", "2")
-    async with Broadcast(url) as broadcast, broadcast.subscribe("chatroom") as subscriber:
+    async with (
+        Broadcast(f"{scheme}://{url.partition('://')[2]}") as broadcast,
+        broadcast.subscribe("chatroom") as subscriber,
+    ):
         await broadcast.publish("chatroom", "hello")
         assert await subscriber.get() == Event("chatroom", "hello")
 

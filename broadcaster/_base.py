@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, Self
 from urllib.parse import urlparse
@@ -89,6 +90,8 @@ def _backend_class(scheme: str) -> Callable[[str], BroadcastBackend]:
 
 
 def _backend_for(url: str) -> BroadcastBackend:
+    # SQLAlchemy names a driver in the scheme. The backend has only one, asyncpg.
+    url = re.sub(r"^(postgres|postgresql)\+\w+(?=://)", r"\1", url)
     scheme = _scheme_of(url)
     try:
         backend_class = _backend_class(scheme)
@@ -109,7 +112,8 @@ class Broadcast:
 
     Args:
         url: Where the broker is. The scheme selects the backend: ``memory``, ``redis``,
-            ``rediss``, ``postgres``, ``postgresql``, ``kafka`` or ``pulsar``.
+            ``rediss``, ``postgres``, ``postgresql``, ``kafka`` or ``pulsar``. A driver in
+            the scheme, as in ``postgresql+psycopg``, is ignored.
 
     Raises:
         ValueError: The URL or a setting of its backend is not valid.
