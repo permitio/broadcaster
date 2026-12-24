@@ -348,6 +348,13 @@ async def test_disconnect_lets_the_broker_answer_a_subscribe_in_progress(
     assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
 
 
+@pytest.fixture
+def short_grace(monkeypatch: pytest.MonkeyPatch) -> None:
+    """For disconnects that wait in vain for the broker to answer."""
+    monkeypatch.setattr("broadcaster._backends.pulsar.CLOSE_GRACE_SECONDS", 0.2)
+
+
+@pytest.mark.usefixtures("short_grace")
 async def test_disconnect_ends_a_first_publish_that_the_driver_never_answers(
     client: FakeClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -370,6 +377,7 @@ async def test_disconnect_ends_a_first_publish_that_the_driver_never_answers(
     assert client.closed
 
 
+@pytest.mark.usefixtures("short_grace")
 async def test_disconnect_does_not_wait_long_for_a_subscribe(client: FakeClient) -> None:
     broadcast = Broadcast("pulsar://localhost")
 
@@ -408,6 +416,7 @@ async def test_a_cancelled_first_publish_that_fails_does_not_fail_the_next(
         await within(broadcast.publish("one", "next"))
 
 
+@pytest.mark.usefixtures("short_grace")
 async def test_disconnect_ends_a_publish_that_waits_for_the_broker(client: FakeClient) -> None:
     broadcast = Broadcast("pulsar://localhost")
     await broadcast.connect()
