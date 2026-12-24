@@ -13,7 +13,10 @@ from broadcaster._base import Event
 
 logger = logging.getLogger(__name__)
 
-POOL_MAX_SIZE = int(os.getenv("BROADCASTER_PG_MAX_POOL_SIZE", "10"))
+MAX_POOL_SIZE_VARIABLE = "BROADCASTER_PG_MAX_POOL_SIZE"
+DEFAULT_MAX_POOL_SIZE = 10
+# One connection listens, one is ready to publish.
+MIN_POOL_SIZE = 2
 
 # TCP keepalive on the Postgres connections.
 #
@@ -97,6 +100,21 @@ def _socket_of(conn: asyncpg.Connection) -> socket.socket | None:
     return cast("socket.socket | None", transport.get_extra_info("socket"))
 
 
+def _max_pool_size() -> int:
+    value = os.getenv(MAX_POOL_SIZE_VARIABLE)
+    if value is None:
+        return DEFAULT_MAX_POOL_SIZE
+    try:
+        size = int(value)
+    except ValueError:
+        size = 0
+    if size < 1:
+        raise ValueError(
+            f"{MAX_POOL_SIZE_VARIABLE} must be a whole number of at least 1, got {value!r}"
+        )
+    return size
+
+
 class _SharedPool:
     """The pool that every Broadcast of one URL uses within one event loop."""
 
@@ -114,6 +132,7 @@ class PostgresBackend(BroadcastBackend):
     def __init__(self, url: str) -> None:
         self._url = url
         self._dsn, self._keepalive = split_keepalive_options(url)
+        self._max_pool_size = _max_pool_size()
         self._conn: asyncpg.pool.PoolConnectionProxy | None = None
 
     async def _init_connection(self, conn: asyncpg.Connection) -> None:
@@ -138,11 +157,10 @@ class PostgresBackend(BroadcastBackend):
         shared = self._pools.setdefault((asyncio.get_running_loop(), self._url), _SharedPool())
         async with shared.opening:
             if shared.pool is None:
-                # asyncpg defaults min_size to 10, which fails for smaller pools.
                 pool = await asyncpg.create_pool(
                     self._dsn,
-                    min_size=min(POOL_MAX_SIZE, 10),
-                    max_size=POOL_MAX_SIZE,
+                    min_size=min(MIN_POOL_SIZE, self._max_pool_size),
+                    max_size=self._max_pool_size,
                     init=self._init_connection,
                 )
                 shared.pool = cast("asyncpg.Pool", pool)

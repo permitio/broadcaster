@@ -1,6 +1,7 @@
 """Connection pool of the Postgres backend, against a real Postgres."""
 
 import asyncio
+import functools
 import gc
 import os
 import threading
@@ -20,6 +21,7 @@ PG_URL = os.getenv(
     "BROADCASTER_POSTGRES_URL",
     "postgres://postgres:postgres@localhost:5432/broadcaster",
 )
+LIMIT_VARIABLE = "BROADCASTER_PG_MAX_POOL_SIZE"
 
 
 class Database:
@@ -29,6 +31,14 @@ class Database:
         self._admin = admin
         self._application = f"broadcaster-test-{uuid4().hex}"
         self.url = f"{PG_URL}?application_name={self._application}"
+
+    async def connection_count(self) -> int:
+        count = await self._admin.fetchval(
+            "SELECT count(*) FROM pg_stat_activity WHERE application_name = $1",
+            self._application,
+        )
+        assert isinstance(count, int)
+        return count
 
 
 def port_of(server: asyncio.Server) -> int:
@@ -54,6 +64,67 @@ async def database() -> AsyncGenerator[Database]:
     yield Database(admin)
     await admin.close()
     await close_pools()
+
+
+# --- size of the pool ----------------------------------------------------------
+
+
+async def test_starts_with_a_listening_and_a_ready_connection(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(LIMIT_VARIABLE, raising=False)
+    async with Broadcast(database.url):
+        assert await database.connection_count() == 2
+
+
+@pytest.mark.parametrize(("limit", "at_start"), [(1, 1), (2, 2), (5, 2)])
+async def test_a_limit_below_ten_is_accepted(
+    database: Database, monkeypatch: pytest.MonkeyPatch, limit: int, at_start: int
+) -> None:
+    monkeypatch.setenv(LIMIT_VARIABLE, str(limit))
+    async with Broadcast(database.url) as broadcast:
+        assert await database.connection_count() == at_start
+        async with broadcast.subscribe("chatroom") as subscriber:
+            await broadcast.publish("chatroom", "hello")
+            assert await receive(subscriber, 1) == ["hello"]
+
+
+async def test_a_burst_stays_within_the_limit_and_then_shrinks(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(LIMIT_VARIABLE, "4")
+    monkeypatch.setattr(
+        asyncpg,
+        "create_pool",
+        functools.partial(asyncpg.create_pool, max_inactive_connection_lifetime=0.5),
+    )
+
+    async def publish_from_its_own_broadcast(message: str) -> None:
+        async with Broadcast(database.url) as publisher:
+            await publisher.publish("chatroom", message)
+
+    messages = [str(number) for number in range(40)]
+    async with (
+        Broadcast(database.url) as broadcast,
+        broadcast.subscribe("chatroom") as subscriber,
+    ):
+        await asyncio.gather(*map(publish_from_its_own_broadcast, messages))
+        assert await database.connection_count() == 4
+        assert sorted(await receive(subscriber, 40)) == sorted(messages)
+        for _ in range(100):
+            if await database.connection_count() <= 2:
+                break
+            await asyncio.sleep(0.05)
+        assert await database.connection_count() <= 2
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "ten", "2.5", ""])
+def test_a_bad_limit_is_refused_with_a_clear_error(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv(LIMIT_VARIABLE, value)
+    with pytest.raises(ValueError, match=f"{LIMIT_VARIABLE} must be .*{value!r}"):
+        Broadcast(PG_URL)
 
 
 # --- pools and event loops ---------------------------------------------------------

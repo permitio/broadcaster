@@ -113,9 +113,14 @@ text is skipped, with a warning in the log.
 
 ### PostgreSQL
 
-Both `postgres://` and `postgresql://` select this backend. Set
-`BROADCASTER_PG_MAX_POOL_SIZE` to a positive integer to limit the connection pool
-(default 10). Allow one connection per open PostgreSQL `Broadcast` instance.
+Both `postgres://` and `postgresql://` select this backend. Every `Broadcast` with the
+same URL in one event loop shares a connection pool. The pool opens 2 connections, one to
+listen and one ready to publish, and grows to at most 10. Set `BROADCASTER_PG_MAX_POOL_SIZE`
+to another positive integer to change that limit. With 1 the pool opens 1 connection.
+
+An open `Broadcast` holds one connection until `disconnect()`. When the limit is reached,
+`connect()` waits for another `Broadcast` to disconnect. A process that listens with one and
+publishes with another needs a limit of at least 2.
 
 The backend enables TCP keepalive to detect a silent peer during an idle `LISTEN`.
 The defaults are 30 seconds of inactivity, 10 seconds between probes and three missed

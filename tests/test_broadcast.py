@@ -6,7 +6,6 @@ import asyncpg
 import pytest
 
 from broadcaster import Broadcast, Event
-from broadcaster._backends import postgres
 from broadcaster._base import Unsubscribed
 
 
@@ -74,7 +73,7 @@ async def test_postgres(monkeypatch: pytest.MonkeyPatch) -> None:
     url = os.getenv(
         "BROADCASTER_POSTGRES_URL", "postgres://postgres:postgres@localhost:5432/broadcaster"
     )
-    monkeypatch.setattr(postgres, "POOL_MAX_SIZE", 2)
+    monkeypatch.setenv("BROADCASTER_PG_MAX_POOL_SIZE", "2")
     async with Broadcast(url) as broadcast, broadcast.subscribe("chatroom") as subscriber:
         await broadcast.publish("chatroom", "hello")
         assert await subscriber.get() == Event("chatroom", "hello")
