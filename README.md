@@ -75,6 +75,10 @@ that subscribes to a channel gets its messages, except [with Pulsar](#pulsar).
 Keep credentials in a secret manager and pass connection settings to the application at
 runtime. Avoid logging broker URLs.
 
+A channel name is a name on the broker: a Redis channel, a PostgreSQL channel, a Kafka or
+Pulsar topic. When users of your application can choose one, check it against the channels
+they may use. Otherwise they can listen to everything your broker account can read.
+
 ### Redis
 
 ```text
@@ -126,6 +130,13 @@ An open `Broadcast` holds one connection, on which it listens and publishes, unt
 `disconnect()`. When the limit is reached, `connect()` waits for another `Broadcast` to
 disconnect. A process that listens with one and publishes with another needs a limit of at
 least 2.
+
+By default the connection uses TLS only if the server offers it, and does not verify the
+server. Add `sslmode=verify-full` to require TLS and check the certificate and hostname.
+
+```text
+postgres://user:password@db.example.org/broadcaster?sslmode=verify-full&sslrootcert=/etc/ssl/pg-ca.pem
+```
 
 PostgreSQL limits a message to 7,999 bytes and a channel name to 63 bytes. `publish()` raises
 an error for a longer one, and so does `subscribe()`.
