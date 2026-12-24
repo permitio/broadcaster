@@ -275,6 +275,72 @@ async def test_a_cancelled_subscribe_closes_its_consumer(client: FakeClient) -> 
                 await asyncio.sleep(0.01)
 
 
+async def test_disconnect_lets_the_broker_answer_a_subscribe_in_progress(
+    client: FakeClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    broadcast = Broadcast("pulsar://localhost")
+
+    async def subscribe() -> None:
+        async with broadcast.subscribe("one"):
+            pass
+
+    await broadcast.connect()
+    client.answering.clear()
+    subscribing = asyncio.create_task(subscribe())
+    await asyncio.sleep(0.05)
+    disconnecting = asyncio.create_task(broadcast.disconnect())
+    await asyncio.sleep(0.05)
+    # Closed now, the driver would never return from its subscribe().
+    closed_early = client.closed
+    client.answering.set()
+    await within(disconnecting)
+    assert not closed_early
+    assert client.consumers["one"].closed
+    assert client.closed
+    with pytest.raises(BroadcastDisconnected):
+        await within(subscribing)
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+async def test_disconnect_ends_a_first_publish_that_the_driver_never_answers(
+    client: FakeClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    answering = threading.Event()
+
+    def never_return(_channel: str) -> None:
+        answering.wait(timeout=10)
+
+    monkeypatch.setattr(client, "create_producer", never_return)
+    broadcast = Broadcast("pulsar://localhost")
+    await broadcast.connect()
+    publishing = asyncio.create_task(broadcast.publish("one", "lost"))
+    await asyncio.sleep(0.05)
+    try:
+        await within(broadcast.disconnect())
+        with pytest.raises(BroadcastDisconnected):
+            await within(publishing)
+    finally:
+        answering.set()
+    assert client.closed
+
+
+async def test_disconnect_does_not_wait_long_for_a_subscribe(client: FakeClient) -> None:
+    broadcast = Broadcast("pulsar://localhost")
+
+    async def subscribe() -> None:
+        async with broadcast.subscribe("one"):
+            pass
+
+    await broadcast.connect()
+    client.answering.clear()
+    subscribing = asyncio.create_task(subscribe())
+    await asyncio.sleep(0.05)
+    await within(broadcast.disconnect())
+    assert client.closed
+    with pytest.raises(BroadcastDisconnected):
+        await within(subscribing)
+
+
 async def test_a_cancelled_first_publish_that_fails_does_not_fail_the_next(
     client: FakeClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:

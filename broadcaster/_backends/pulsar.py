@@ -12,6 +12,9 @@ from broadcaster._base import Event
 
 logger = logging.getLogger(__name__)
 
+# How long disconnect() waits for the broker to answer the calls in progress.
+CLOSE_GRACE_SECONDS = 2.0
+
 
 def _port_of(url: ParseResult) -> int | None:
     with contextlib.suppress(ValueError):
@@ -80,13 +83,17 @@ class PulsarBackend(BroadcastBackend):
         producers, self._producers = self._producers, {}
         for channel in tuple(self._receiver_tasks):
             await self.unsubscribe(channel)
+        # The driver may never return from a call whose client closes meanwhile.
+        in_progress = self._closing.union(p for p in producers.values() if not p.done())
+        if in_progress:
+            await asyncio.wait(in_progress, timeout=CLOSE_GRACE_SECONDS)
         for creating in producers.values():
             if creating.done():
                 await _close_when_open(creating)
         # Also ends what still waits for the broker.
         await _close(client)
         for creating in producers.values():
-            await _wait_for(creating)
+            creating.cancel()
             _failed(creating)  # Retrieves its error, which asyncio would log otherwise.
 
     @override
@@ -135,6 +142,8 @@ class PulsarBackend(BroadcastBackend):
                 asyncio.to_thread(self._client.create_producer, channel)
             )
         await asyncio.wait({creating})
+        if creating.cancelled():
+            raise RuntimeError("Not connected to Pulsar broker")
         try:
             await asyncio.to_thread(creating.result().send, str(message).encode())
         except Exception:
