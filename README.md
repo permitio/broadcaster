@@ -80,6 +80,16 @@ Use `rediss://cache.example.org:6379` for TLS with certificate and hostname veri
 Redis ACL users can supply both username and password in the URL. Percent-encode each
 component separately. The default port is 6379 for both schemes.
 
+`subscribe()` returns once Redis has confirmed it. When the subscriber connection is lost,
+every subscriber ends. TCP keepalive (30 seconds idle, 10 between probes, 3 probes) and a
+`PING` after 15 quiet seconds find a server that went silent within 25 seconds.
+
+Publishing uses a connection of its own. A `publish()` that finds this connection dead opens
+a new one and sends the message again. If the connection breaks after Redis received the
+message but before it replied, the message is delivered twice. A `publish()` that takes
+longer than 10 seconds raises `redis.exceptions.TimeoutError`. A message that is not UTF-8
+text is skipped, with a warning in the log.
+
 ### PostgreSQL
 
 Both `postgres://` and `postgresql://` select this backend. Set

@@ -1,85 +1,389 @@
+"""The Redis backend against a real Redis whose connections get lost."""
+
 import asyncio
-import os
-from unittest.mock import AsyncMock
+import errno
+import socket
+from collections.abc import Iterator
+from typing import Any
 
 import pytest
-from redis.asyncio.client import PubSub
-from redis.asyncio.connection import SSLConnection
 from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import NoPermissionError
+from redis.exceptions import TimeoutError as RedisTimeoutError
 
-from broadcaster import Broadcast, BroadcastDisconnected
-from broadcaster._backends.redis import RedisBackend
-from broadcaster._base import Unsubscribed
+from broadcaster import Broadcast, Event
+from broadcaster._backends import redis as redis_backend
+from broadcaster._backends._keepalive import tcp_keepalive_options
+from broadcaster._backends.base import override
+from broadcaster._base import Subscriber, Unsubscribed
+from tests.helpers import receive, within
+from tests.redis_server import RedisServer, free_port, run_redis
+
+pytestmark = [pytest.mark.integration, pytest.mark.redis]
+
+REQUIREPASS = "broadcaster-test"
 
 
-@pytest.mark.parametrize(
-    ("userinfo", "username"),
-    [("user%40example", "user@example"), ("", None)],
-)
-async def test_redis_auth(
-    monkeypatch: pytest.MonkeyPatch, userinfo: str, username: str | None
+@pytest.fixture(scope="module")
+def shared_server() -> Iterator[RedisServer]:
+    with run_redis() as server:
+        yield server
+
+
+@pytest.fixture
+def server(shared_server: RedisServer) -> Iterator[RedisServer]:
+    yield shared_server
+    assert shared_server.client_count("normal") == 0, "a test left a connection open"
+    assert shared_server.client_count("pubsub") == 0, "a test left a subscriber open"
+
+
+@pytest.fixture(params=[None, REQUIREPASS], ids=["no password", "password"])
+def password(server: RedisServer, request: pytest.FixtureRequest) -> Iterator[str | None]:
+    password = request.param
+    if not isinstance(password, str):
+        yield None
+        return
+    server.cli("CONFIG", "SET", "requirepass", password)
+    try:
+        yield password
+    finally:
+        server.cli("CONFIG", "SET", "requirepass", "", password=password)
+
+
+async def _assert_ends(subscriber: Subscriber) -> None:
+    with pytest.raises(Unsubscribed):
+        await within(subscriber.get())
+
+
+async def _assert_works(url: str) -> None:
+    async with Broadcast(url) as broadcast, broadcast.subscribe("chatroom") as subscriber:
+        await broadcast.publish("chatroom", "hello")
+        assert await receive(subscriber, 1) == ["hello"]
+
+
+async def test_killed_subscriber_connection_ends_every_subscriber(
+    server: RedisServer, password: str | None
 ) -> None:
-    monkeypatch.setattr(PubSub, "connect", AsyncMock())
-    backend = RedisBackend(f"rediss://{userinfo}:pass%2Fword@localhost:6380")
+    url = f"redis://:{password}@localhost:{server.port}" if password is not None else server.url
+    async with (
+        Broadcast(url) as broadcast,
+        broadcast.subscribe("one") as one,
+        broadcast.subscribe("two") as two,
+    ):
+        await broadcast.publish("one", "before")
+        assert await receive(one, 1) == ["before"]
+
+        killed = server.cli("CLIENT", "KILL", "TYPE", "pubsub", password=password)
+        assert int(killed) == 1
+
+        await _assert_ends(one)
+        await _assert_ends(two)
+        assert await broadcast._backend.next_published() is None
+
+    await _assert_works(url)
+
+
+async def test_a_connection_lost_during_unsubscribe_keeps_the_callers_exception(
+    server: RedisServer,
+) -> None:
+    async with Broadcast(server.url) as broadcast, broadcast.subscribe("other") as other:
+        with pytest.raises(RuntimeError, match="application error"):  # noqa: PT012
+            async with broadcast.subscribe("chatroom"):
+                server.cli("CLIENT", "KILL", "TYPE", "pubsub")
+                raise RuntimeError("application error")
+        await _assert_ends(other)
+
+
+async def test_lost_subscriber_connection_is_not_reopened(server: RedisServer) -> None:
+    async with (
+        Broadcast(server.url) as broadcast,
+        broadcast.subscribe("chatroom") as subscriber,
+    ):
+        server.cli("CLIENT", "KILL", "TYPE", "pubsub")
+        await _assert_ends(subscriber)
+
+        with pytest.raises(RedisConnectionError):
+            await broadcast._backend.subscribe("other")
+        assert server.client_count("pubsub") == 0
+
+
+async def test_restart_ends_the_subscriber_and_publishing_recovers() -> None:
+    with run_redis() as server:
+        async with Broadcast(server.url) as publishing:
+            await publishing.publish("chatroom", "before")
+            async with (
+                Broadcast(server.url) as listening,
+                listening.subscribe("chatroom") as subscriber,
+            ):
+                server.restart()
+                await _assert_ends(subscriber)
+
+            async with (
+                Broadcast(server.url) as listening,
+                listening.subscribe("chatroom") as subscriber,
+            ):
+                await publishing.publish("chatroom", "after")
+                assert await receive(subscriber, 1) == ["after"]
+
+
+async def test_silent_redis_ends_the_subscriber(
+    server: RedisServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(redis_backend, "PING_INTERVAL_SECONDS", 0.3)
+    monkeypatch.setattr(redis_backend, "PING_TIMEOUT_SECONDS", 0.3)
+    async with (
+        Broadcast(server.url) as broadcast,
+        broadcast.subscribe("chatroom") as subscriber,
+    ):
+        server.pause()
+        try:
+            await _assert_ends(subscriber)
+        finally:
+            server.unpause()
+
+
+async def test_quiet_subscriber_stays_subscribed(
+    server: RedisServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(redis_backend, "PING_INTERVAL_SECONDS", 0.05)
+    async with Broadcast(server.url) as broadcast:
+        async with broadcast.subscribe("chatroom") as subscriber:
+            await asyncio.sleep(0.5)
+            await broadcast.publish("chatroom", "still here")
+            assert await receive(subscriber, 1) == ["still here"]
+        # Outside of pub/sub mode Redis answers PING in another form.
+        await asyncio.sleep(0.5)
+        async with broadcast.subscribe("chatroom") as subscriber:
+            await broadcast.publish("chatroom", "again")
+            assert await receive(subscriber, 1) == ["again"]
+
+
+async def test_connection_lost_without_subscribers_is_opened_again(server: RedisServer) -> None:
+    async with Broadcast(server.url) as broadcast:
+        async with broadcast.subscribe("chatroom"):
+            pass
+        while server.client_count("pubsub"):  # noqa: ASYNC110 - Redis sends no event for it.
+            await asyncio.sleep(0.05)
+        server.cli("CLIENT", "KILL", "TYPE", "normal")
+        await asyncio.sleep(0.2)
+
+        async with broadcast.subscribe("chatroom") as subscriber:
+            await broadcast.publish("chatroom", "hello")
+            assert await receive(subscriber, 1) == ["hello"]
+
+
+async def test_publish_only_broadcast_opens_no_subscriber_connection(
+    server: RedisServer,
+) -> None:
+    async with Broadcast(server.url) as broadcast:
+        await broadcast.publish("chatroom", "hello")
+        assert server.client_count("normal") == 1
+        assert server.client_count("pubsub") == 0
+
+
+async def test_publish_reconnects_a_dead_idle_connection(server: RedisServer) -> None:
+    async with (
+        Broadcast(server.url) as listening,
+        Broadcast(server.url) as publishing,
+        listening.subscribe("chatroom") as subscriber,
+    ):
+        await publishing.publish("chatroom", "before")
+        assert await receive(subscriber, 1) == ["before"]
+
+        assert int(server.cli("CLIENT", "KILL", "TYPE", "normal")) == 2
+
+        await publishing.publish("chatroom", "after")
+        assert await receive(subscriber, 1) == ["after"]
+
+
+async def test_publish_to_a_silent_redis_times_out_then_recovers(
+    server: RedisServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(redis_backend, "PUBLISH_TIMEOUT_SECONDS", 0.3)
+    async with Broadcast(server.url) as broadcast:
+        server.pause()
+        try:
+            with pytest.raises(RedisTimeoutError):
+                await broadcast.publish("chatroom", "lost")
+        finally:
+            server.unpause()
+        monkeypatch.setattr(redis_backend, "PUBLISH_TIMEOUT_SECONDS", 5)
+        await broadcast.publish("chatroom", "after")
+
+
+async def test_connections_the_kernel_gives_up_on(
+    server: RedisServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    transports: list[Any] = []
+    open_connection = asyncio.open_connection
+
+    async def recording_open_connection(
+        **options: Any,
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        reader, writer = await open_connection(**options)
+        transports.append(writer.transport)
+        return reader, writer
+
+    def fail_like_unanswered_keepalive_probes(transport: Any) -> None:  # noqa: ANN401
+        transport._force_close(TimeoutError(errno.ETIMEDOUT, "Operation timed out"))
+
+    monkeypatch.setattr(asyncio, "open_connection", recording_open_connection)
+    async with (
+        Broadcast(server.url) as publishing,
+        Broadcast(server.url) as listening,
+        listening.subscribe("chatroom") as subscriber,
+    ):
+        publisher_transport, _, subscriber_transport = transports
+
+        fail_like_unanswered_keepalive_probes(publisher_transport)
+        await asyncio.sleep(0.1)
+        await publishing.publish("chatroom", "after")
+        assert await receive(subscriber, 1) == ["after"]
+
+        fail_like_unanswered_keepalive_probes(subscriber_transport)
+        await _assert_ends(subscriber)
+
+
+async def test_concurrent_publishes_arrive_in_order(server: RedisServer) -> None:
+    messages = [str(number) for number in range(200)]
+    async with (
+        Broadcast(server.url) as broadcast,
+        broadcast.subscribe("chatroom") as subscriber,
+    ):
+        await asyncio.gather(*[broadcast.publish("chatroom", text) for text in messages])
+        assert await receive(subscriber, len(messages)) == messages
+
+
+async def test_subscribe_returns_once_redis_confirmed(server: RedisServer) -> None:
+    async with Broadcast(server.url) as broadcast:
+        for number in range(10):
+            async with broadcast.subscribe(f"room-{number}"):
+                counts = server.cli("PUBSUB", "NUMSUB", f"room-{number}").split()
+                assert counts == [f"room-{number}", "1"]
+
+
+async def test_concurrent_first_subscribes_share_one_connection(server: RedisServer) -> None:
+    async with Broadcast(server.url) as broadcast:
+        backend = broadcast._backend
+        await asyncio.gather(*[backend.subscribe(f"room-{number}") for number in range(20)])
+        assert server.client_count("pubsub") == 1
+        assert server.cli("PUBSUB", "CHANNELS").count("room-") == 20
+
+
+async def test_refused_subscribe_raises_and_leaves_the_rest_working(server: RedisServer) -> None:
+    async with Broadcast(server.url) as broadcast, broadcast.subscribe("allowed") as subscriber:
+        server.cli("ACL", "SETUSER", "default", "resetchannels", "&allowed")
+        try:
+            with pytest.raises(NoPermissionError):
+                async with broadcast.subscribe("forbidden"):
+                    pass
+        finally:
+            server.cli("ACL", "SETUSER", "default", "allchannels")
+        await broadcast.publish("allowed", "hello")
+        assert await receive(subscriber, 1) == ["hello"]
+
+
+async def test_leaving_one_channel_keeps_the_other(server: RedisServer) -> None:
+    async with Broadcast(server.url) as broadcast, broadcast.subscribe("stay") as stay:
+        async with broadcast.subscribe("leave"):
+            pass
+        await broadcast.publish("leave", "nobody listens")
+        await broadcast.publish("stay", "hello")
+        assert await receive(stay, 1) == ["hello"]
+
+
+async def test_message_that_is_not_text_is_skipped(server: RedisServer) -> None:
+    async with (
+        Broadcast(server.url) as broadcast,
+        broadcast.subscribe("chatroom") as subscriber,
+    ):
+        await broadcast.publish("chatroom", b"\xff\xfe")
+        await broadcast.publish("chatroom", "héllo")
+        assert await receive(subscriber, 1) == ["héllo"]
+
+
+async def test_connect_fails_when_nothing_listens() -> None:
+    backend = redis_backend.RedisBackend(f"redis://127.0.0.1:{free_port()}")
+    with pytest.raises(RedisConnectionError):
+        await backend.connect()
+    await backend.disconnect()
+
+
+async def test_disconnect_without_connect() -> None:
+    await redis_backend.RedisBackend("redis://localhost").disconnect()
+
+
+async def test_disconnect_after_a_cancelled_connect(server: RedisServer) -> None:
+    backend = redis_backend.RedisBackend(server.url)
+    server.pause()
+    try:
+        connecting = asyncio.create_task(backend.connect())
+        await asyncio.sleep(0.2)
+        assert not connecting.done()
+        connecting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await connecting
+        await backend.disconnect()
+    finally:
+        server.unpause()
+
+
+async def test_next_published_waits_for_the_first_subscribe(server: RedisServer) -> None:
+    backend = redis_backend.RedisBackend(server.url)
     await backend.connect()
     try:
-        pool = backend._client.connection_pool
-        assert pool.connection_class is SSLConnection
-        options = pool.connection_kwargs
-        assert options["ssl_check_hostname"] is True
-        assert options["username"] == username
-        assert options["password"] == "pass/word"  # noqa: S105 - decoded URL fixture.
-        assert options["port"] == 6380
-        assert options["socket_keepalive"] is True
+        waiting = asyncio.create_task(backend.next_published())
+        await asyncio.sleep(0.2)
+        assert not waiting.done()
+        assert server.client_count("pubsub") == 0
+
+        await backend.subscribe("chatroom")
+        await backend.publish("chatroom", "hello")
+        assert await within(waiting) == Event("chatroom", "hello")
     finally:
         await backend.disconnect()
 
 
-async def test_redis_connect_failure(monkeypatch: pytest.MonkeyPatch) -> None:
-    connect = AsyncMock(side_effect=RedisConnectionError("service unavailable"))
-    monkeypatch.setattr(PubSub, "connect", connect)
-    with pytest.raises(RedisConnectionError, match="service unavailable"):
-        await Broadcast("redis://localhost").connect()
+async def test_backend_connects_again_after_a_loss(server: RedisServer) -> None:
+    backend = redis_backend.RedisBackend(server.url)
+    for message in ("first", "second"):
+        await backend.connect()
+        await backend.subscribe("chatroom")
+        await backend.publish("chatroom", message)
+        event = await within(backend.next_published())
+        assert event == Event("chatroom", message)
+        server.cli("CLIENT", "KILL", "TYPE", "pubsub")
+        assert await within(backend.next_published()) is None
+        await backend.disconnect()
 
 
-@pytest.mark.integration
-@pytest.mark.redis
-async def test_redis_connection_loss_ends_all_subscriptions() -> None:
-    url = os.getenv("BROADCASTER_REDIS_URL", "redis://localhost:6379")
-    async with (
-        Broadcast(url) as broadcast,
-        broadcast.subscribe("first") as first,
-        broadcast.subscribe("second") as second,
-    ):
-        assert isinstance(broadcast._backend, RedisBackend)
-        connection = broadcast._backend._subscriber.connection
-        assert connection is not None
-        # Drop just this test's socket while the listener is reading from it.
-        await connection.disconnect(nowait=True)
-        async with asyncio.timeout(5):
-            with pytest.raises(Unsubscribed):
-                await first.get()
-            assert [event async for event in second] == []
+async def test_connections_have_tcp_keepalive(server: RedisServer) -> None:
+    applied: list[tuple[object, ...]] = []
+    original = socket.socket.setsockopt
 
-            with pytest.raises(BroadcastDisconnected):
-                async with broadcast.subscribe("lost"):
-                    pytest.fail("Subscription unexpectedly succeeded after socket loss")
+    class RecordingSocket(socket.socket):
+        @override
+        def setsockopt(self, *args: Any) -> None:
+            applied.append(args)
+            original(self, *args)
 
-
-@pytest.mark.integration
-@pytest.mark.redis
-async def test_redis_loss_during_unsubscribe(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def lose_connection(client: PubSub, *_channels: str) -> None:
-        assert client.connection is not None
-        await client.connection.disconnect(nowait=True)
-        raise RedisConnectionError("lost connection during UNSUBSCRIBE")
-
-    url = os.getenv("BROADCASTER_REDIS_URL", "redis://localhost:6379")
-    async with Broadcast(url) as broadcast, broadcast.subscribe("other") as other:
-        monkeypatch.setattr(PubSub, "unsubscribe", lose_connection)
-        with pytest.raises(RuntimeError, match="application error"):
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(socket, "socket", RecordingSocket)
+        async with Broadcast(server.url) as broadcast:
+            applied.clear()
             async with broadcast.subscribe("chatroom"):
-                raise RuntimeError("application error")
-        async with asyncio.timeout(5):
-            with pytest.raises(Unsubscribed):
-                await other.get()
+                pass
+    assert (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1) in applied
+    expected = tcp_keepalive_options(idle=30, interval=10, count=3)
+    assert expected
+    for option, value in expected.items():
+        assert (socket.IPPROTO_TCP, option, value) in applied
+
+
+def test_tcp_keepalive_options_are_accepted_by_a_socket() -> None:
+    options = tcp_keepalive_options(idle=30, interval=10, count=3)
+    assert sorted(options.values()) == [3, 10, 30]
+    with socket.socket() as sock:
+        for option, value in options.items():
+            sock.setsockopt(socket.IPPROTO_TCP, option, value)
+            assert sock.getsockopt(socket.IPPROTO_TCP, option) == value

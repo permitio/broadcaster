@@ -1,118 +1,306 @@
 import asyncio
 import logging
-import socket
-from urllib.parse import unquote, urlparse
+from collections import deque
+from collections.abc import AsyncGenerator, Callable
+from contextlib import asynccontextmanager
+from typing import Any
+from urllib.parse import unquote, urlsplit
 
-from redis.asyncio import Redis
-from redis.asyncio.retry import Retry
-from redis.backoff import NoBackoff
+from redis.asyncio import Connection, SSLConnection
 from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import RedisError, ResponseError
 from redis.exceptions import TimeoutError as RedisTimeoutError
 
+from broadcaster._backends._keepalive import tcp_keepalive_options
 from broadcaster._backends.base import BroadcastBackend, override
 from broadcaster._base import Event
 
 logger = logging.getLogger(__name__)
 
+CONNECT_TIMEOUT_SECONDS = 10.0
+SUBSCRIBE_TIMEOUT_SECONDS = 10.0
+PUBLISH_TIMEOUT_SECONDS = 10.0
+PING_INTERVAL_SECONDS = 15.0
+PING_TIMEOUT_SECONDS = 10.0
+CLOSE_TIMEOUT_SECONDS = 1.0
 
-def _keepalive_options() -> dict[int, int]:
-    idle = getattr(socket, "TCP_KEEPIDLE", None) or getattr(socket, "TCP_KEEPALIVE", None)
-    return {
-        option: value
-        for option, value in (
-            (idle, 30),
-            (getattr(socket, "TCP_KEEPINTVL", None), 10),
-            (getattr(socket, "TCP_KEEPCNT", None), 3),
-        )
-        if option is not None
-    }
+KEEPALIVE_IDLE_SECONDS = 30
+KEEPALIVE_INTERVAL_SECONDS = 10
+KEEPALIVE_PROBES = 3
 
 
 class RedisBackend(BroadcastBackend):
-    """Redis pub/sub with explicit subscription loss and TLS for rediss URLs."""
+    """Redis PUB/SUB, on one connection that publishes and one that subscribes.
+
+    ``connect`` opens the publishing connection, and the first ``subscribe`` the subscriber
+    connection. When the subscriber connection is lost, ``next_published`` returns None:
+    nothing subscribes again by itself, because messages were missed meanwhile and the
+    application has to know.
+    """
 
     def __init__(self, url: str) -> None:
-        self._url = urlparse(url)
+        parts = urlsplit(url)
+        self._options: dict[str, Any] = {
+            "host": parts.hostname or "localhost",
+            "port": parts.port or 6379,
+            "username": unquote(parts.username or "") or None,
+            "password": unquote(parts.password or "") or None,
+        }
+        if parts.scheme == "rediss":
+            self._options["ssl_check_hostname"] = True
+        self._connection_class = SSLConnection if parts.scheme == "rediss" else Connection
+        self._publisher: _Publisher | None = None
+        self._subscriber: _Subscriber | None = None
 
     @override
     async def connect(self) -> None:
-        self._client = Redis(
-            host=self._url.hostname or "localhost",
-            port=self._url.port or 6379,
-            username=unquote(self._url.username) if self._url.username not in (None, "") else None,
-            password=unquote(self._url.password) if self._url.password is not None else None,
-            ssl=self._url.scheme == "rediss",
-            ssl_check_hostname=True,
-            decode_responses=True,
-            protocol=2,
-            socket_keepalive=True,
-            socket_keepalive_options=_keepalive_options(),
-            # Even a final retry calls redis-py's reconnect hook. A gap must be visible
-            # to subscribers so the application can reconnect and resynchronize.
-            retry=Retry(NoBackoff(), 0, supported_errors=()),
-        )
-        self._subscriber = self._client.pubsub()
-        self._pending: dict[str, asyncio.Event] = {}
-        self._lost = False
-        try:
-            await self._subscriber.connect()
-        except BaseException:
-            await self.disconnect()
-            raise
+        connection = self._new_connection()
+        await _open(connection)
+        self._publisher = _Publisher(connection)
+        self._subscriber = _Subscriber(self._new_connection)
 
     @override
     async def disconnect(self) -> None:
+        publisher, self._publisher = self._publisher, None
+        subscriber, self._subscriber = self._subscriber, None
         try:
-            await self._subscriber.aclose()
+            if subscriber is not None:
+                await subscriber.close()
         finally:
-            await self._client.aclose()
+            if publisher is not None:
+                await publisher.close()
 
     @override
     async def subscribe(self, channel: str) -> None:
-        # SUBSCRIBE sends a command but returns before Redis acknowledges it.
-        # Wait for the reader to see that response before publishing on another socket.
-        ready = asyncio.Event()
-        self._pending[channel] = ready
-        try:
-            async with asyncio.timeout(10):
-                await self._subscriber.subscribe(channel)
-                await ready.wait()
-            if self._lost:
-                raise RedisConnectionError("Redis disconnected before acknowledging SUBSCRIBE")
-        finally:
-            del self._pending[channel]
+        """Subscribe to ``channel`` and return once Redis has confirmed it."""
+        if self._subscriber is None:
+            raise RuntimeError("The Redis backend is not connected")
+        await self._subscriber.subscribe(channel)
 
     @override
     async def unsubscribe(self, channel: str) -> None:
-        if self._lost:
-            return
-        try:
+        if self._subscriber is not None:
             await self._subscriber.unsubscribe(channel)
-        except (RedisConnectionError, RedisTimeoutError):
-            # A lost socket already removed the subscription. Let the listener end
-            # the remaining subscriptions without masking an application exception.
-            self._lost = True
-            logger.debug("Redis connection lost during unsubscribe")
 
     @override
     async def publish(self, channel: str, message: str) -> None:
-        await self._client.publish(channel, message)
+        """Publish ``message``, on a new connection when the open one turns out to be dead."""
+        if self._publisher is None:
+            raise RuntimeError("The Redis backend is not connected")
+        await self._publisher.publish(channel, message)
 
     @override
     async def next_published(self) -> Event | None:
+        """Return the next event, or None once the subscriber connection is lost."""
+        if self._subscriber is None:
+            raise RuntimeError("The Redis backend is not connected")
+        return await self._subscriber.next_event()
+
+    def _new_connection(self) -> Connection:
+        # A bare redis-py connection never retries, and unlike redis-py's PubSub it does not
+        # subscribe again behind our back.
+        return self._connection_class(
+            **self._options,
+            # RESP3 hands messages over as push data, outside of the replies.
+            protocol=2,
+            socket_connect_timeout=CONNECT_TIMEOUT_SECONDS,
+            socket_timeout=CONNECT_TIMEOUT_SECONDS,
+            socket_keepalive=True,
+            socket_keepalive_options=tcp_keepalive_options(
+                KEEPALIVE_IDLE_SECONDS, KEEPALIVE_INTERVAL_SECONDS, KEEPALIVE_PROBES
+            ),
+        )
+
+
+class _Publisher:
+    def __init__(self, connection: Connection) -> None:
+        self._connection = connection
+        # One command at a time, so that replies match and messages keep their order.
+        self._lock = asyncio.Lock()
+
+    async def publish(self, channel: str, message: str) -> None:
+        async with _time_limit(PUBLISH_TIMEOUT_SECONDS, "complete a PUBLISH"), self._lock:
+            reused = self._connection.is_connected
+            try:
+                await self._send(channel, message)
+            except RedisConnectionError:
+                if not reused:
+                    raise
+                await self._send(channel, message)
+
+    async def _send(self, channel: str, message: str) -> None:
         try:
-            while True:
-                message = await self._subscriber.get_message(timeout=None)
-                if message is None:
-                    continue
-                channel = message["channel"]
-                if message["type"] == "subscribe" and channel in self._pending:
-                    self._pending[channel].set()
-                elif message["type"] == "message":
-                    return Event(channel=channel, message=message["data"])
-        except (RedisConnectionError, RedisTimeoutError):
-            self._lost = True
-            for ready in self._pending.values():
-                ready.set()
-            logger.warning("Redis subscriber connection lost; ending subscriptions")
-            return None
+            await self._connection.send_command("PUBLISH", channel, message)
+            await self._connection.read_response()
+        except ResponseError:
+            raise
+        except BaseException:
+            # A reply that was not read would answer the next command.
+            await self._connection.disconnect(nowait=True)
+            raise
+
+    async def close(self) -> None:
+        await _close(self._connection)
+
+
+class _Subscriber:
+    """The subscriber connection, and the task that reads everything Redis sends on it."""
+
+    def __init__(self, new_connection: Callable[[], Connection]) -> None:
+        self._new_connection = new_connection
+        self._opening = asyncio.Lock()
+        self._connection: Connection | None = None
+        self._reader: asyncio.Task[None] | None = None
+        self._events: asyncio.Queue[Event | None] = asyncio.Queue()
+        self._channels: set[str] = set()
+        # Redis answers commands in order: who waits for each answer, or None.
+        self._unanswered: deque[asyncio.Future[None] | None] = deque()
+        self._ended = False
+
+    async def next_event(self) -> Event | None:
+        event = await self._events.get()
+        if event is None:
+            # The end stays the end for whoever asks again.
+            self._events.put_nowait(None)
+        return event
+
+    async def subscribe(self, channel: str) -> None:
+        connection = await self._connected()
+        confirmed = asyncio.Future[None]()
+        # When sending fails nobody awaits the future, and asyncio would log its error.
+        confirmed.add_done_callback(lambda done: done.cancelled() or done.exception())
+        async with _time_limit(SUBSCRIBE_TIMEOUT_SECONDS, "confirm a SUBSCRIBE"):
+            await self._send(connection, confirmed, "SUBSCRIBE", channel)
+            await confirmed
+
+    async def unsubscribe(self, channel: str) -> None:
+        connection = self._connection
+        if connection is None:
+            return
+        try:
+            await self._send(connection, None, "UNSUBSCRIBE", channel)
+        except RedisError:
+            # The connection is lost, and the subscription with it. The reader reports it.
+            logger.debug("Could not unsubscribe on a lost Redis connection")
+
+    async def close(self) -> None:
+        self._end()
+        try:
+            if self._reader is not None:
+                self._reader.cancel()
+                await asyncio.wait([self._reader])
+        finally:
+            connection = self._connection
+            if connection is not None:
+                self._forget(RedisConnectionError("The Redis subscriber connection was closed"))
+                await _close(connection)
+
+    def _end(self) -> None:
+        self._ended = True
+        self._events.put_nowait(None)
+
+    async def _connected(self) -> Connection:
+        async with self._opening:
+            if self._connection is None and not self._ended:
+                connection = self._new_connection()
+                await _open(connection)
+                self._connection = connection
+                self._reader = asyncio.create_task(self._read(connection))
+            if self._connection is None or self._ended:
+                raise RedisConnectionError("The Redis subscriber connection has ended")
+            return self._connection
+
+    async def _send(
+        self, connection: Connection, answered: asyncio.Future[None] | None, *command: str
+    ) -> None:
+        # Sending on a closed redis-py connection would open it again, without subscriptions.
+        if not connection.is_connected:
+            raise RedisConnectionError("The Redis subscriber connection is lost")
+        self._unanswered.append(answered)
+        await connection.send_command(*command)
+
+    async def _read(self, connection: Connection) -> None:
+        try:
+            await self._receive(connection)
+        except Exception as error:  # noqa: BLE001 - whatever ends the reader ends the subscribers.
+            if self._channels:
+                logger.warning(
+                    "Lost the Redis subscriber connection (%s): ending its subscribers",
+                    type(error).__name__,
+                )
+                self._end()
+            self._forget(error)
+            await connection.disconnect(nowait=True)
+
+    def _forget(self, error: Exception) -> None:
+        self._connection = None
+        for answered in self._unanswered:
+            if answered is not None and not answered.done():
+                answered.set_exception(error)
+        self._unanswered.clear()
+
+    async def _receive(self, connection: Connection) -> None:
+        pinged = False
+        while True:
+            timeout = PING_TIMEOUT_SECONDS if pinged else PING_INTERVAL_SECONDS
+            try:
+                reply = await connection.read_response(disable_decoding=True, timeout=timeout)
+            except ResponseError as refusal:
+                answered = self._unanswered.popleft()
+                if answered is not None and not answered.done():
+                    answered.set_exception(refusal)
+                pinged = False
+                continue
+            if reply is not None:
+                self._handle(reply)
+                pinged = False
+            elif pinged:
+                raise RedisTimeoutError(f"Redis did not answer PING within {timeout:g} s")
+            else:
+                await self._send(connection, None, "PING")
+                pinged = True
+
+    def _handle(self, reply: list[bytes] | bytes) -> None:
+        kind, *details = reply if isinstance(reply, list) else [reply]
+        if kind == b"message":
+            try:
+                event = Event(channel=details[0].decode(), message=details[1].decode())
+            except UnicodeDecodeError:
+                logger.warning("Skipped a Redis message that is not UTF-8 text")
+                return
+            self._events.put_nowait(event)
+            return
+        if kind == b"subscribe":
+            self._channels.add(details[0].decode())
+        elif kind == b"unsubscribe":
+            self._channels.discard(details[0].decode())
+        answered = self._unanswered.popleft()
+        if answered is not None and not answered.done():
+            answered.set_result(None)
+
+
+async def _open(connection: Connection) -> None:
+    try:
+        async with _time_limit(CONNECT_TIMEOUT_SECONDS, "accept a connection"):
+            await connection.connect()
+    except BaseException:
+        await connection.disconnect(nowait=True)
+        raise
+
+
+async def _close(connection: Connection) -> None:
+    try:
+        # Over TLS the socket closes after a goodbye, which a silent peer does not answer.
+        async with asyncio.timeout(CLOSE_TIMEOUT_SECONDS):
+            await connection.disconnect()
+    except (RedisError, OSError) as error:
+        logger.debug("Closing a Redis connection failed: %s", type(error).__name__)
+
+
+@asynccontextmanager
+async def _time_limit(seconds: float, action: str) -> AsyncGenerator[None]:
+    try:
+        async with asyncio.timeout(seconds):
+            yield
+    except TimeoutError:
+        raise RedisTimeoutError(f"Redis did not {action} within {seconds:g} s") from None
