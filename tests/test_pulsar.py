@@ -285,7 +285,7 @@ async def test_disconnect_ends_a_publish_that_waits_for_the_broker(client: FakeC
     await asyncio.sleep(0.05)
     publishing[0].cancel()
     await within(broadcast.disconnect())
-    with pytest.raises(RuntimeError, match="AlreadyClosed"):
+    with pytest.raises(BroadcastDisconnected):
         await within(publishing[1])
     assert client.closed
     assert [producer.closed for producer in client.producers] == [True]
