@@ -359,17 +359,23 @@ class _Publisher:
     async def _open(self) -> None:
         connection = self._new_connection()
         await _open(connection)
+        if self._closed:
+            # Before Python 3.12 asyncio can miss the cancellation by close().
+            await _close(connection)
+            raise RedisConnectionError("The Redis publishing connection was closed")
         self._connection = connection
         self._reader = asyncio.create_task(self._read(connection))
         self._readers.add(self._reader)
         self._reader.add_done_callback(self._readers.discard)
 
     async def _write(self) -> None:
-        while True:
+        while not self._closed:
             await self._may_send.wait()
             self._may_send.clear()
             while self._queue and self._unanswered_messages < MAX_UNANSWERED_MESSAGES:
-                if self._connection is None:
+                if self._queue[0].result.done():
+                    self._queue.popleft()
+                elif self._connection is None:
                     try:
                         await self._open()
                     except Exception as error:  # noqa: BLE001 - goes to those who wait for it.

@@ -1,13 +1,15 @@
 """Many publishes at the same time, against a Redis that the test slows down or cuts off."""
 
 import asyncio
+import contextlib
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
 import pytest
+from redis.asyncio import Connection
 from redis.exceptions import TimeoutError as RedisTimeoutError
 
-from broadcaster import Broadcast
+from broadcaster import Broadcast, BroadcastDisconnected
 from broadcaster._backends import redis as redis_backend
 from tests.helpers import within
 
@@ -177,6 +179,44 @@ async def test_a_publish_that_waits_too_long_for_its_turn_leaves_the_others_alon
         await within(large)
         await within(broadcast.publish("chatroom", "2"))
         assert [[text[0] for text in published] for published in server.received] == [["0", "2"]]
+
+
+async def test_a_message_that_cannot_be_sent_opens_no_other_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(redis_backend, "PUBLISH_TIMEOUT_SECONDS", 0.2)
+    async with slow_redis() as server, Broadcast(server.url) as broadcast:
+        server.may_read.clear()
+        with pytest.raises(RedisTimeoutError):
+            await within(broadcast.publish("chatroom", "0" + "x" * LARGE))
+        await asyncio.sleep(0.1)
+        assert len(server.received) == 1
+
+
+async def test_disconnect_ends_a_connection_attempt_that_misses_its_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """As asyncio.wait_for() of Python 3.11 does when its result comes at the same time."""
+    open_connection = redis_backend._open
+    connecting = asyncio.Event()
+
+    async def open_in_spite_of_it(connection: Connection) -> None:
+        connecting.set()
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.sleep(5)
+        await open_connection(connection)
+
+    async with slow_redis() as server:
+        broadcast = Broadcast(server.url)
+        await broadcast.connect()
+        monkeypatch.setattr(redis_backend, "_open", open_in_spite_of_it)
+        server.cut_connections()
+        publishing = asyncio.create_task(broadcast.publish("chatroom", "late"))
+        await within(connecting.wait())
+        await within(broadcast.disconnect(), 2)
+        with pytest.raises(BroadcastDisconnected):
+            await within(publishing)
+        assert server.received[1:] == [[]]
 
 
 async def test_a_publish_that_is_cancelled_before_its_turn_is_not_sent() -> None:
