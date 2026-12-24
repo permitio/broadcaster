@@ -1,7 +1,9 @@
 import asyncio
+import contextlib
 import logging
 import os
 import socket
+from collections.abc import AsyncGenerator
 from typing import ClassVar, cast
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -18,7 +20,8 @@ DEFAULT_MAX_POOL_SIZE = 10
 # One connection listens, one is ready to publish.
 MIN_POOL_SIZE = 2
 
-# Seconds to wait for the server when a connection goes back to the pool.
+# Seconds to wait for a publish in progress, and then for the server, when a connection
+# goes back to the pool.
 RELEASE_TIMEOUT = 10.0
 
 # TCP keepalive on the Postgres connections.
@@ -180,7 +183,6 @@ class PostgresBackend(BroadcastBackend):
         self._pool = await self._get_pool()
         conn = await self._pool.acquire()
         self._listen_queue: asyncio.Queue[Event | None] = asyncio.Queue()
-        # asyncpg refuses a second operation on a connection while one is running.
         self._conn_lock = asyncio.Lock()
         conn.add_termination_listener(self._termination_listener)
         self._conn = conn
@@ -197,32 +199,40 @@ class PostgresBackend(BroadcastBackend):
             logger.debug("Postgres connection already released at disconnect")
             return
         try:
+            async with asyncio.timeout(RELEASE_TIMEOUT), self._conn_lock:
+                # asyncpg warns of a connection that is released while it listens.
+                await conn.reset()
             await self._pool.release(conn, timeout=RELEASE_TIMEOUT)
         except (OSError, asyncpg.InterfaceError, asyncpg.PostgresError) as exc:
-            # asyncpg closed the connection and freed its place in the pool.
+            with contextlib.suppress(asyncpg.InterfaceError):  # asyncpg closed it already
+                conn.terminate()
             logger.warning(
                 "Postgres did not reset a released connection, closed it: %s",
                 type(exc).__name__,
             )
 
-    def _connected(self) -> asyncpg.pool.PoolConnectionProxy:
-        if self._conn is None:
+    @contextlib.asynccontextmanager
+    async def _exclusive_connection(self) -> AsyncGenerator[asyncpg.pool.PoolConnectionProxy]:
+        """Wait for the turn of an operation, because asyncpg refuses a second one meanwhile."""
+        conn = self._conn
+        if conn is None:
             raise asyncpg.InterfaceError("The Postgres backend is not connected")
-        return self._conn
+        async with self._conn_lock:
+            if self._conn is not conn:
+                raise asyncpg.InterfaceError("The Postgres backend was disconnected")
+            yield conn
 
     @override
     async def subscribe(self, channel: str) -> None:
-        conn = self._connected()
-        async with self._conn_lock:
+        async with self._exclusive_connection() as conn:
             await conn.add_listener(channel, self._listener)
 
     @override
     async def unsubscribe(self, channel: str) -> None:
         if self._conn is None:
             return
-        conn = self._conn
         try:
-            async with self._conn_lock:
+            async with self._exclusive_connection() as conn:
                 await conn.remove_listener(channel, self._listener)
         except (
             asyncpg.InterfaceError,
@@ -235,8 +245,7 @@ class PostgresBackend(BroadcastBackend):
 
     @override
     async def publish(self, channel: str, message: str) -> None:
-        conn = self._connected()
-        async with self._conn_lock:
+        async with self._exclusive_connection() as conn:
             await conn.execute("SELECT pg_notify($1, $2);", channel, message)
 
     def _listener(self, _connection: object, _pid: int, channel: str, payload: str) -> None:

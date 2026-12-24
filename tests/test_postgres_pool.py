@@ -333,8 +333,46 @@ async def test_disconnect_does_not_wait_for_a_silent_server(
     broadcast = Broadcast(database.url.replace(parts.netloc.split("@")[-1], f"127.0.0.1:{port}"))
     await broadcast.connect()
     proxy.silence()
+    publishing = asyncio.create_task(broadcast.publish("chatroom", "lost"))
+    await asyncio.sleep(0.1)
     await within(broadcast.disconnect())
+    with pytest.raises((OSError, asyncpg.PostgresError, asyncpg.InterfaceError)):
+        await within(publishing)
     await proxy.close()
+
+
+@pytest.mark.parametrize("turns", [1, 5, 8])
+async def test_disconnect_lets_a_publish_in_progress_finish(
+    database: Database, caplog: pytest.LogCaptureFixture, turns: int
+) -> None:
+    broadcast = Broadcast(database.url)
+    await broadcast.connect()
+    before = await database.connection_ids()
+    publishing = [asyncio.create_task(broadcast.publish("chatroom", str(n))) for n in range(3)]
+    for _ in range(turns):
+        await asyncio.sleep(0)
+    await within(broadcast.disconnect())
+    first, *waiting = await within(asyncio.gather(*publishing, return_exceptions=True))
+    assert first is None
+    for result in waiting:
+        assert result is None or isinstance(result, asyncpg.InterfaceError)
+    assert await database.connection_ids() == before
+    assert not caplog.records
+
+
+async def test_disconnect_with_subscribers_gives_the_connection_back(
+    database: Database, caplog: pytest.LogCaptureFixture
+) -> None:
+    broadcast = Broadcast(database.url)
+    await broadcast.connect()
+    before = await database.connection_ids()
+    async with broadcast.subscribe("one") as one, broadcast.subscribe("two") as two:
+        await broadcast.disconnect()
+        for subscriber in (one, two):
+            with pytest.raises(Unsubscribed):
+                await within(subscriber.get())
+    assert await database.connection_ids() == before
+    assert not caplog.records
 
 
 async def test_disconnect_without_a_connection_does_nothing(database: Database) -> None:
