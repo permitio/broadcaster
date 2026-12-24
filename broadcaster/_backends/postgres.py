@@ -2,20 +2,17 @@ import asyncio
 import logging
 import os
 import socket
-from typing import Any, Dict, Optional, Tuple
+from typing import ClassVar, cast
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import asyncpg
 
-from .._base import Event
-from .base import BroadcastBackend
+from broadcaster._backends.base import BroadcastBackend, override
+from broadcaster._base import Event
 
 logger = logging.getLogger(__name__)
 
-try:
-    POOL_MAX_SIZE = int(os.getenv("BROADCASTER_PG_MAX_POOL_SIZE"))
-except TypeError:
-    POOL_MAX_SIZE = 10
+POOL_MAX_SIZE = int(os.getenv("BROADCASTER_PG_MAX_POOL_SIZE", "10"))
 
 # TCP keepalive on the Postgres connections.
 #
@@ -41,7 +38,7 @@ KEEPALIVE_PARAMS = (
     "keepalives_interval",
     "keepalives_count",
 )
-DEFAULT_KEEPALIVE: Dict[str, int] = {
+DEFAULT_KEEPALIVE: dict[str, int] = {
     "keepalives": 1,
     "keepalives_idle": 30,
     "keepalives_interval": 10,
@@ -49,7 +46,7 @@ DEFAULT_KEEPALIVE: Dict[str, int] = {
 }
 
 
-def split_keepalive_options(url: str) -> Tuple[str, Dict[str, int]]:
+def split_keepalive_options(url: str) -> tuple[str, dict[str, int]]:
     """Return ``(url_without_keepalive_params, keepalive_options)``.
 
     Unknown or absent parameters fall back to DEFAULT_KEEPALIVE; a value that is
@@ -68,7 +65,7 @@ def split_keepalive_options(url: str) -> Tuple[str, Dict[str, int]]:
     return clean_url, options
 
 
-def apply_tcp_keepalive(sock: Any, idle: int, interval: int, count: int) -> bool:
+def apply_tcp_keepalive(sock: socket.socket, idle: int, interval: int, count: int) -> bool:
     """Enable TCP keepalive on ``sock`` with the given timings (seconds).
 
     Linux names the timers TCP_KEEPIDLE / TCP_KEEPINTVL / TCP_KEEPCNT; macOS
@@ -82,49 +79,45 @@ def apply_tcp_keepalive(sock: Any, idle: int, interval: int, count: int) -> bool
     except (OSError, AttributeError) as exc:
         logger.warning("could not enable SO_KEEPALIVE on the Postgres socket: %r", exc)
         return False
-    idle_opt = getattr(socket, "TCP_KEEPIDLE", None) or getattr(
-        socket, "TCP_KEEPALIVE", None
-    )
+    idle_opt = getattr(socket, "TCP_KEEPIDLE", None) or getattr(socket, "TCP_KEEPALIVE", None)
     for opt, value in (
         (idle_opt, idle),
         (getattr(socket, "TCP_KEEPINTVL", None), interval),
         (getattr(socket, "TCP_KEEPCNT", None), count),
     ):
-        if opt is None or value is None or int(value) <= 0:
+        if opt is None or value <= 0:
             continue
         try:
             sock.setsockopt(socket.IPPROTO_TCP, opt, int(value))
         except OSError as exc:
-            logger.warning(
-                "could not set TCP keepalive option %s=%s: %r", opt, value, exc
-            )
+            logger.warning("could not set TCP keepalive option %s=%s: %r", opt, value, exc)
     return True
 
 
-def _socket_of(conn: Any) -> Optional[Any]:
+def _socket_of(conn: asyncpg.Connection) -> socket.socket | None:
     transport = getattr(conn, "_transport", None)
     if transport is None:
         return None
-    return transport.get_extra_info("socket")
+    return cast("socket.socket | None", transport.get_extra_info("socket"))
 
 
 class PostgresBackend(BroadcastBackend):
-    _pools: Dict[str, Any] = {}
+    """Publish and listen through shared asyncpg connections."""
+
+    _pools: ClassVar[dict[str, asyncpg.Pool]] = {}
     _pools_lock = asyncio.Lock()
 
-    def __init__(self, url: str):
+    def __init__(self, url: str) -> None:
         self._url = url
         self._dsn, self._keepalive = split_keepalive_options(url)
 
-    async def _init_connection(self, conn: Any) -> None:
-        """asyncpg pool ``init`` hook: runs once for every new connection."""
+    async def _init_connection(self, conn: asyncpg.Connection) -> None:
+        """Asyncpg pool ``init`` hook: runs once for every new connection."""
         if not self._keepalive["keepalives"]:
             return
         sock = _socket_of(conn)
         if sock is None:
-            logger.warning(
-                "asyncpg connection exposes no socket; TCP keepalive not applied"
-            )
+            logger.warning("asyncpg connection exposes no socket; TCP keepalive not applied")
             return
         apply_tcp_keepalive(
             sock,
@@ -133,49 +126,54 @@ class PostgresBackend(BroadcastBackend):
             self._keepalive["keepalives_count"],
         )
 
-    async def _get_pool(self) -> Any:
-        async with self.__class__._pools_lock:
-            if self._url not in self.__class__._pools:
-                self.__class__._pools[self._url] = await asyncpg.create_pool(
-                    self._dsn, max_size=POOL_MAX_SIZE, init=self._init_connection
+    async def _get_pool(self) -> asyncpg.Pool:
+        async with self._pools_lock:
+            if self._url not in self._pools:
+                # asyncpg defaults min_size to 10, which fails for smaller pools.
+                self._pools[self._url] = await asyncpg.create_pool(
+                    self._dsn,
+                    min_size=min(POOL_MAX_SIZE, 10),
+                    max_size=POOL_MAX_SIZE,
+                    init=self._init_connection,
                 )
-            return self.__class__._pools[self._url]
+            return self._pools[self._url]
 
+    @override
     async def connect(self) -> None:
         self._conn = await (await self._get_pool()).acquire()
-        self._listen_queue: asyncio.Queue = asyncio.Queue()
+        self._listen_queue: asyncio.Queue[Event | None] = asyncio.Queue()
         self._conn.add_termination_listener(self._termination_listener)
 
+    @override
     async def disconnect(self) -> None:
         try:
             self._conn.remove_termination_listener(self._termination_listener)
-        except Exception:
-            # Best effort, would fail if conn already closed (thus released)
-            pass
+        except asyncpg.InterfaceError:
+            logger.debug("Postgres connection already released at disconnect")
+        finally:
+            await (await self._get_pool()).release(self._conn)
 
-        await (await self._get_pool()).release(self._conn)
-        self._conn = None
-
+    @override
     async def subscribe(self, channel: str) -> None:
         await self._conn.add_listener(channel, self._listener)
 
+    @override
     async def unsubscribe(self, channel: str) -> None:
         try:
             await self._conn.remove_listener(channel, self._listener)
-        except Exception:
-            # Best effort, would fail if conn already closed (thus released)
-            pass
+        except (asyncpg.InterfaceError, asyncpg.PostgresConnectionError):
+            logger.debug("Postgres connection unavailable at unsubscribe")
 
+    @override
     async def publish(self, channel: str, message: str) -> None:
         await self._conn.execute("SELECT pg_notify($1, $2);", channel, message)
 
-    async def _listener(self, *args: Any) -> None:
-        connection, pid, channel, payload = args
-        event = Event(channel=channel, message=payload)
-        await self._listen_queue.put(event)
+    def _listener(self, _connection: object, _pid: int, channel: str, payload: str) -> None:
+        self._listen_queue.put_nowait(Event(channel=channel, message=payload))
 
-    async def _termination_listener(self, *args: Any) -> None:
-        await self._listen_queue.put(None)
+    def _termination_listener(self, _connection: object) -> None:
+        self._listen_queue.put_nowait(None)
 
-    async def next_published(self) -> Event:
+    @override
+    async def next_published(self) -> Event | None:
         return await self._listen_queue.get()

@@ -1,13 +1,4 @@
-#!/bin/sh -e
+#!/usr/bin/env bash
+set -euo pipefail
 
-if [ -d 'venv' ] ; then
-    PREFIX="venv/bin/"
-else
-    PREFIX=""
-fi
-
-set -x
-
-${PREFIX}python setup.py sdist bdist_wheel
-${PREFIX}twine check dist/*
-# ${PREFIX}mkdocs build
+uv run --no-sync uv build --clear --offline --no-build-isolation

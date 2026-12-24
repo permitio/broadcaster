@@ -1,18 +1,4 @@
-#!/bin/sh
+#!/usr/bin/env bash
+set -euo pipefail
 
-export PREFIX=""
-if [ -d 'venv' ] ; then
-    export PREFIX="venv/bin/"
-fi
-
-set -ex
-
-if [ -z $GITHUB_ACTIONS ]; then
-    scripts/check
-fi
-
-${PREFIX}coverage run -m pytest
-
-if [ -z $GITHUB_ACTIONS ]; then
-    scripts/coverage
-fi
+uv run --no-sync coverage run -m pytest "$@"

@@ -1,10 +1,4 @@
-#!/bin/sh -e
+#!/usr/bin/env bash
+set -euo pipefail
 
-export PREFIX=""
-if [ -d 'venv' ] ; then
-    export PREFIX="venv/bin/"
-fi
-
-set -x
-
-${PREFIX}coverage report
+uv run --no-sync coverage report --show-missing

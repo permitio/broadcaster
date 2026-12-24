@@ -1,32 +1,36 @@
 import asyncio
-import typing
 
-from .._base import Event
-from .base import BroadcastBackend
+from broadcaster._backends.base import BroadcastBackend, override
+from broadcaster._base import Event
 
 
 class MemoryBackend(BroadcastBackend):
-    def __init__(self, url: str):
-        self._subscribed: typing.Set = set()
+    """Deliver events within a single Broadcast instance."""
 
+    def __init__(self, url: str) -> None:  # noqa: ARG002 - uniform backend constructor.
+        self._subscribed: set[str] = set()
+
+    @override
     async def connect(self) -> None:
-        self._published: asyncio.Queue = asyncio.Queue()
+        self._published: asyncio.Queue[Event] = asyncio.Queue()
 
+    @override
     async def disconnect(self) -> None:
-        pass
+        self._subscribed.clear()
 
+    @override
     async def subscribe(self, channel: str) -> None:
         self._subscribed.add(channel)
 
+    @override
     async def unsubscribe(self, channel: str) -> None:
         self._subscribed.remove(channel)
 
-    async def publish(self, channel: str, message: typing.Any) -> None:
-        event = Event(channel=channel, message=message)
-        await self._published.put(event)
+    @override
+    async def publish(self, channel: str, message: str) -> None:
+        if channel in self._subscribed:
+            await self._published.put(Event(channel=channel, message=message))
 
+    @override
     async def next_published(self) -> Event:
-        while True:
-            event = await self._published.get()
-            if event.channel in self._subscribed:
-                return event
+        return await self._published.get()

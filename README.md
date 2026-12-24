@@ -1,170 +1,137 @@
-# Broadcaster (Permit fork)
+# Broadcaster
 
-This is a fork of [encode/broadcaster](https://github.com/encode/broadcaster).
+Publish a message once and deliver it to everyone listening on a channel. Broadcaster gives
+async Python applications the same API for in-memory events, Redis, PostgreSQL, Kafka and
+Apache Pulsar. Use it to send live updates to connected WebSocket clients.
 
-----
+[Permit.io](https://www.permit.io/) maintains this fork of [Encode's Broadcaster][upstream].
+Install [`permit-broadcaster`][pypi] and import `broadcaster`.
 
-Broadcaster helps you develop realtime streaming functionality by providing
-a simple broadcast API onto a number of different backend services.
+## Try it in memory
 
-It currently supports [Redis PUB/SUB](https://redis.io/topics/pubsub), [Apache Kafka](https://kafka.apache.org/), [Apache Pulsar](https://pulsar.apache.org/) and [Postgres LISTEN/NOTIFY](https://www.postgresql.org/docs/current/sql-notify.html), plus a simple in-memory backend, that you can use for local development or during testing.
+In a Python project, install the published package with [uv][uv].
 
-<img src="https://raw.githubusercontent.com/encode/broadcaster/master/docs/demo.gif" alt='WebSockets Demo'>
+```bash
+uv add permit-broadcaster
+```
 
-Here's a complete example of the backend code for a simple websocket chat app:
-
-**app.py**
+Save this as `demo.py`. Subscribe before publishing so the listener is ready.
 
 ```python
-# Requires: `starlette`, `uvicorn`, `jinja2`
-# Run with `uvicorn example:app`
+import asyncio
+import sys
+
 from broadcaster import Broadcast
-from starlette.applications import Starlette
-from starlette.concurrency import run_until_first_complete
-from starlette.routing import Route, WebSocketRoute
-from starlette.templating import Jinja2Templates
 
 
-broadcast = Broadcast("redis://localhost:6379")
-templates = Jinja2Templates("templates")
+async def main() -> None:
+    """Send an order update to a local subscriber."""
+    async with Broadcast("memory://") as bus, bus.subscribe(channel="orders") as inbox:
+        await bus.publish(channel="orders", message="Order 42 shipped")
+        event = await inbox.get()
+        sys.stdout.write(f"{event.channel} {event.message}\n")
 
 
-async def homepage(request):
-    template = "index.html"
-    context = {"request": request}
-    return templates.TemplateResponse(template, context)
-
-
-async def chatroom_ws(websocket):
-    await websocket.accept()
-    await run_until_first_complete(
-        (chatroom_ws_receiver, {"websocket": websocket}),
-        (chatroom_ws_sender, {"websocket": websocket}),
-    )
-
-
-async def chatroom_ws_receiver(websocket):
-    async for message in websocket.iter_text():
-        await broadcast.publish(channel="chatroom", message=message)
-
-
-async def chatroom_ws_sender(websocket):
-    async with broadcast.subscribe(channel="chatroom") as subscriber:
-        async for event in subscriber:
-            await websocket.send_text(event.message)
-
-
-routes = [
-    Route("/", homepage),
-    WebSocketRoute("/", chatroom_ws, name='chatroom_ws'),
-]
-
-
-app = Starlette(
-    routes=routes, on_startup=[broadcast.connect], on_shutdown=[broadcast.disconnect],
-)
+asyncio.run(main())
 ```
 
-The HTML template for the front end [is available here](https://github.com/encode/broadcaster/blob/master/example/templates/index.html), and is adapted from [Pieter Noordhuis's PUB/SUB demo](https://gist.github.com/pietern/348262).
+Run `uv run demo.py`. It prints `orders Order 42 shipped`.
 
-## Requirements
+Use `async for event in inbox` to keep listening. Each subscriber receives its own copy
+of the message. Leaving the block unsubscribes the listener and closes the connection.
 
-Python 3.7+
+## Run the chat example and tests
 
-## Installation
-
-* `pip install permit-broadcaster`
-* `pip install permit-broadcaster[redis]`
-* `pip install permit-broadcaster[pulsar]`
-* `pip install permit-broadcaster[postgres]`
-* `pip install permit-broadcaster[kafka]`
-
-## Available backends
-
-* `Broadcast('memory://')`
-* `Broadcast("redis://localhost:6379")`
-* `Broadcast("pulsar://localhost:6650")`
-* `Broadcast("postgres://localhost:5432/broadcaster")`
-* `Broadcast("kafka://localhost:9092")`
-* `Broadcast("kafka://broker_1:9092,broker_2:9092")`
-
-
-## Postgres TCP keepalive
-
-A `LISTEN` connection is idle by nature: it sends nothing and waits for `NOTIFY`s. If the
-server's address goes silent without closing the socket (e.g. an RDS Multi-AZ failover, a
-network partition) the client never receives a FIN/RST, the socket stays `ESTABLISHED`, and
-the listener is deaf with no error. asyncpg exposes no keepalive option, so the Postgres
-backend enables TCP keepalive on every pooled connection itself. It is **on by default**
-(idle 30 s, 10 s between probes, 3 lost probes → the connection errors within ~60 s of the
-peer going silent and the subscriber is notified). Tune or disable it with the libpq
-parameter names in the URL (they are stripped before the URL reaches asyncpg):
-
-```
-postgres://user:pw@host:5432/db?keepalives=1&keepalives_idle=30&keepalives_interval=10&keepalives_count=3
-postgres://user:pw@host:5432/db?keepalives=0     # disable
-```
-
-The existing `BROADCASTER_PG_MAX_POOL_SIZE` environment variable still controls the pool size.
-
-## Kafka environment variables
-
-The following environment variables are exposed to allow SASL authentication with Kafka (along with their default assignment):
-
-```
-KAFKA_SECURITY_PROTOCOL=PLAINTEXT   # PLAINTEXT, SASL_PLAINTEXT, SASL_SSL
-KAFKA_SASL_MECHANISM=PLAIN   # PLAIN, SCRAM-SHA-256, SCRAM-SHA-512
-KAFKA_PLAIN_USERNAME=None   # any str
-KAFKA_PLAIN_PASSWORD=None   # any str
-KAFKA_SSL_CAFILE=None   # CA Certificate file path for kafka connection
-KAFKA_SSL_CAPATH=None   # Path to directory of trusted PEM certificates for kafka connection
-KAFKA_SSL_CERTFILE=None   # Public Certificate path matching key to use for Kafka connection in PEM format
-KAFKA_SSL_KEYFILE=None   # Private key path to use for Kafka connection in PEM format
-KAFKA_SSL_KEY_PASSWORD=None   # Private key password
-```
-
-For full details refer to the (AIOKafka options)[https://aiokafka.readthedocs.io/en/stable/api.html#producer-class] where the variable name matches the capitalised env var with an additional `KAFKA_` prefix.
-For SSL properties see (AIOKafka SSL Context)[https://aiokafka.readthedocs.io/en/stable/api.html#aiokafka.helpers.create_ssl_context].
-
-
-## Apache Pulsar
-
-Support for Apache Pulsar, a distributed messaging system, has been added.
-
-To use Pulsar as a backend, ensure you have the necessary package installed:
+The source tree requires Python 3.11 or newer. Use the Python version in `.python-version`
+for development. See the [upgrade guide][migration] for changes since 0.2.7.
 
 ```bash
-pip install permit-broadcaster[pulsar]
+git clone https://github.com/permitio/broadcaster.git
+cd broadcaster
+scripts/install
+scripts/test
+uv run --locked --all-extras uvicorn example.app:app
 ```
 
-You will also need a running Pulsar instance. Follow the [official Pulsar installation guide](https://pulsar.apache.org/docs/3.3.x/getting-started-home/) for detailed setup instructions. You can also start Pulsar via Docker using the provided `docker-compose.yaml` file in the repository:
+Open [the chat room](http://127.0.0.1:8000/) in two tabs, join under different names
+and send a message. The [chat walkthrough][chat] shows how to connect a broker.
+The default unit tests and chat run without Docker.
 
-```bash
-docker-compose up pulsar
-# The same applies for other services...
+## Choose a backend
+
+`memory://` shares events within one `Broadcast` instance. For multiple workers or
+services, install the driver for a shared broker and pass its URL to `Broadcast`.
+For example, `uv add 'permit-broadcaster[redis]'` installs Redis support.
+
+| Backend | Extra | Local URL |
+| --- | --- | --- |
+| In memory | None | `memory://` |
+| Redis Pub/Sub | `redis` | `redis://localhost:6379` |
+| PostgreSQL LISTEN/NOTIFY | `postgres` | `postgres://localhost:5432/broadcaster` |
+| Apache Kafka | `kafka` | `kafka://localhost:9092` |
+| Apache Pulsar | `pulsar` | `pulsar://localhost:6650` |
+
+The configuration below describes the source tree. Keep credentials in a secret manager
+and pass connection settings to the application at runtime. Avoid logging broker URLs.
+
+### Redis
+
+Use `rediss://cache.example.org:6379` for TLS with certificate and hostname verification.
+Redis ACL users can supply both username and password in the URL. Percent-encode each
+component separately. The default port is 6379 for both schemes.
+
+### PostgreSQL
+
+Both `postgres://` and `postgresql://` select this backend. Set
+`BROADCASTER_PG_MAX_POOL_SIZE` to a positive integer to limit the connection pool
+(default 10). Allow one connection per open PostgreSQL `Broadcast` instance.
+
+The backend enables TCP keepalive to detect a silent peer during an idle `LISTEN`.
+The defaults are 30 seconds of inactivity, 10 seconds between probes and three missed
+probes where supported. Tune these URL parameters or use `?keepalives=0` to disable probes.
+
+```text
+postgres://localhost/broadcaster?keepalives_idle=60&keepalives_interval=15&keepalives_count=4
 ```
 
-**In the Available backends section, add:**
-```python
-Broadcast("pulsar://localhost:6650")
-```
+### Kafka
 
-Ensure you have a Pulsar server running before executing this example.
+Separate bootstrap servers with commas, as in `kafka://broker1:9092,broker2:9092`.
+Set the following environment variables before constructing `Broadcast`.
 
-### Updated Changes
-* **Added Pulsar**: Apache Pulsar is now available as a backend in Broadcaster.
+- `KAFKA_SECURITY_PROTOCOL` defaults to `PLAINTEXT`. Choose `SSL` for TLS or `SASL_SSL`
+  for SASL over TLS.
+- `KAFKA_SASL_MECHANISM` defaults to `PLAIN`. Supply `KAFKA_PLAIN_USERNAME` and
+  `KAFKA_PLAIN_PASSWORD` for password authentication.
+- `KAFKA_SSL_CAFILE` and `KAFKA_SSL_CAPATH` configure the trusted certificate authorities.
+- `KAFKA_SSL_CERTFILE`, `KAFKA_SSL_KEYFILE` and `KAFKA_SSL_KEY_PASSWORD` configure a
+  client certificate and key.
 
+See the [aiokafka API][aiokafka] for the underlying client options.
 
-## Where next?
+## Handle an interrupted subscription
 
-At the moment `broadcaster` is in Alpha, and should be considered a working design document.
+When the Redis or PostgreSQL listener detects a lost connection, the subscriber drains
+queued events. Then `async for` ends and `get()` raises `Unsubscribed`. Reconnect,
+subscribe again and refresh application state from its source of truth. Broadcaster
+does not replay events missed during the gap.
 
-The API should be considered subject to change. If you *do* want to use Broadcaster in its current
-state, make sure to strictly pin your requirements to `broadcaster==0.2.0`.
+## Project information
 
-To be more capable we'd really want to add some additional backends, provide API support for reading recent event history from persistent stores, and provide a serialization/deserialization API...
+- [Development, integration tests and publishing][contributing]
+- [Release history][changelog] and [upgrade guide][migration]
+- [Report a security issue privately][security]
+- [BSD 3-Clause license][license], copyright Encode OSS Ltd
 
-* Serialization / deserialization to support broadcasting structured data.
-* Backends for Redis Streams, Apache Kafka, and RabbitMQ.
-* Add support for `subscribe('chatroom', history=100)` for backends which provide persistence. (Redis Streams, Apache Kafka) This will allow applications to subscribe to channel updates, while also being given an initial window onto the most recent events. We *might* also want to support some basic paging operations, to allow applications to scan back in the event history.
-* Support for pattern subscribes in backends that support it.
+Thanks to Tom Christie and the original [Broadcaster contributors][upstream].
+
+[upstream]: https://github.com/encode/broadcaster
+[pypi]: https://pypi.org/project/permit-broadcaster/
+[uv]: https://docs.astral.sh/uv/
+[chat]: https://github.com/permitio/broadcaster/blob/master/example/README.md
+[aiokafka]: https://aiokafka.readthedocs.io/en/stable/api.html
+[contributing]: https://github.com/permitio/broadcaster/blob/master/CONTRIBUTING.md
+[changelog]: https://github.com/permitio/broadcaster/blob/master/CHANGELOG.md
+[migration]: https://github.com/permitio/broadcaster/blob/master/MIGRATION.md
+[security]: https://github.com/permitio/broadcaster/blob/master/SECURITY.md
+[license]: https://github.com/permitio/broadcaster/blob/master/LICENSE.md

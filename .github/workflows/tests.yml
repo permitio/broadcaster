@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref ||
+    github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  candidate:
+    # The local path runs the caller's own commit. actionlint cannot parse the $/ form yet.
+    uses: ./.github/workflows/validate.yml # zizmor: ignore[self-repository]
+
+  dependency-review:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: high
+          comment-summary-in-pr: >-
+            ${{ github.event.pull_request.head.repo.full_name == github.repository &&
+            github.actor != 'dependabot[bot]' && 'on-failure' || 'never' }}
+
+  security:
+    # Use the exact same revision as the caller, including on pull requests.
+    uses: ./.github/workflows/security.yml # zizmor: ignore[self-repository]
+
+  advisory-comment:
+    needs: security
+    if: >-
+      !cancelled() && github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.actor != 'dependabot[bot]' && needs.security.result == 'failure'
+    permissions:
+      pull-requests: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Link the failed security run without checking out PR code
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          BODY: |
+            [Security checks failed](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}).
+            See the job logs for the failed step. To repeat the dependency checks locally, run
+            `bash .github/scripts/trivy.sh /tmp/trivy.json`,
+            `bash .github/scripts/audit.sh /tmp/python.json` and `pnpm audit`.
+        run: gh pr comment "$NUMBER" --repo "$GITHUB_REPOSITORY" --body "$BODY"
+
+  gate:
+    name: CI
+    needs: [candidate, dependency-review, security, advisory-comment]
+    if: always()
+    permissions: {}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every relevant check to pass
+        env:
+          JOBS: ${{ toJSON(needs) }}
+        run: |
+          jq -e --arg event "$GITHUB_EVENT_NAME" '
+            length > 0 and all(to_entries[];
+              if .key == "advisory-comment" or (.key == "dependency-review" and $event == "push")
+              then .value.result == "skipped" else .value.result == "success" end)
+          ' <<< "$JOBS"
+
+  alert:
+    needs: gate
+    if: >-
+      always() && needs.gate.result != 'success' && github.event_name == 'push' &&
+      github.repository == 'permitio/broadcaster'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Alert on a master branch failure
+        env:
+          WEBHOOK: ${{ secrets.PERMITIO_RND_SLACK_WEBHOOK_URL }}
+          RESULT: ${{ needs.gate.result }}
+        run: bash .github/scripts/ci-alert.sh

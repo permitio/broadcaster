@@ -1,0 +1,66 @@
+minimum_prek_version: "0.6.1"
+update: {cooldown_days: 7, freeze: true}
+
+repos:
+  - repo: local
+    hooks:
+      - id: lockfile
+        name: Check Python lockfile
+        entry: uv lock --check
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: ruff
+        name: Ruff lint
+        entry: uv run --locked --all-extras ruff check
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: ruff-format
+        name: Ruff format
+        entry: uv run --locked --all-extras ruff format --check
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: ty
+        name: Check Python types
+        entry: uv run --locked --all-extras ty check
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: typos
+        name: Check spelling
+        entry: uv run --locked --all-extras typos
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: shellcheck
+        name: Check shell scripts
+        entry: uv run --locked --all-extras shellcheck
+        language: system
+        types: [shell]
+      - id: shfmt
+        name: Check shell formatting
+        entry: uv run --locked --all-extras shfmt -d -i 2
+        language: system
+        types: [shell]
+      - id: zizmor
+        name: Check workflow security
+        entry: uv run --locked --all-extras zizmor --offline --no-progress .github/workflows
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: workflow-scripts
+        name: Check workflow scripts
+        entry: pnpm run check
+        language: system
+        pass_filenames: false
+        always_run: true
+  - repo: https://github.com/rhysd/actionlint
+    rev: 914e7df21a07ef503a81201c76d2b11c789d3fca  # frozen: v1.7.12
+    hooks:
+      - id: actionlint
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: 83d9cd684c87d95d656c1458ef04895a7f1cbd8e  # frozen: v8.30.1
+    hooks:
+      - id: gitleaks
