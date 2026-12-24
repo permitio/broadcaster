@@ -2,8 +2,9 @@
 
 import asyncio
 import subprocess
-from collections.abc import Iterator
+from collections.abc import AsyncGenerator, Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 from redis.exceptions import AuthenticationError
@@ -92,6 +93,16 @@ def server() -> Iterator[RedisServer]:
         yield server
 
 
+@pytest.fixture(autouse=True)
+async def _sockets_close() -> AsyncGenerator[None]:
+    """Let the sockets of a test close, which over TLS takes a goodbye from Redis."""
+    yield
+    loop: Any = asyncio.get_running_loop()
+    async with asyncio.timeout(10):
+        while any(t._sock is not None for t in loop._transports.values()):  # noqa: ASYNC110 - asyncio has no event for it.
+            await asyncio.sleep(0.01)
+
+
 async def _assert_works(url: str) -> None:
     async with Broadcast(url) as broadcast, broadcast.subscribe("chatroom") as subscriber:
         await broadcast.publish("chatroom", "hello")
@@ -156,10 +167,6 @@ async def test_tls_disconnect_does_not_wait_for_a_silent_redis(
         await within(broadcast.disconnect(), 2)
     finally:
         tls_server.unpause()
-    # The sockets close once Redis answers the goodbye, which needs the event loop.
-    while tls_server.client_count("normal") + tls_server.client_count("pubsub"):  # noqa: ASYNC110 - Redis sends no event for it.
-        await asyncio.sleep(0.05)
-    await asyncio.sleep(0.05)
 
 
 async def test_acl_user_and_database(tls_server: RedisServer, certificates: Certificates) -> None:
