@@ -65,6 +65,11 @@ test('CI runs on all PRs and checks every job that can run on them', () => {
   assert.deepEqual(gate.needs.toSorted(), Object.keys(jobs).toSorted());
 });
 
+test('a checkout uses an exact Python 3.14', () => {
+  // For 3.14, uv can choose an installed free-threaded build, which some drivers do not support.
+  assert.match(readFileSync('.python-version', 'utf8'), /^3\.14\.\d+\n$/u);
+});
+
 test('CI rejects failures, cancellations and unexpected skips', () => {
   const { gate } = ci.jobs;
   const script = gate.steps[0]?.run;
