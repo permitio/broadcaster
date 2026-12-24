@@ -734,6 +734,7 @@ async def test_disconnect_ends_a_subscribe_in_progress_first() -> None:
     await within(broadcast.disconnect())
     results = await within(asyncio.gather(*tasks, return_exceptions=True))
     assert [type(result) for result in results] == [BroadcastDisconnected] * 2
+    assert "was disconnected" in str(results[0])
     assert backend.calls == ["connect", "subscribe a", "disconnect"]
 
 

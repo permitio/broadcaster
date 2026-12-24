@@ -414,7 +414,7 @@ class _Connection:
     def check_listening(self) -> None:
         if self.ended:
             raise BroadcastDisconnected(
-                "The broadcast lost its backend and receives no more events; connect again"
+                "The broadcast was disconnected or lost its backend; connect again"
             ) from self.error
 
 
