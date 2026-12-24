@@ -2,7 +2,7 @@
 
 This history covers the [Permit.io distribution](https://pypi.org/project/permit-broadcaster/).
 
-## 0.3.0
+## 0.3.0 (2026-12-24)
 
 See the [upgrade guide](MIGRATION.md) for what to check before you upgrade.
 
