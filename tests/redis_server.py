@@ -76,8 +76,11 @@ class RedisServer:
         """End the server without a goodbye, also while it is paused."""
         _docker("kill", self.name)
 
-    def restart(self) -> None:
-        _docker("restart", "--time", "1", self.name)
+    def stop(self) -> None:
+        _docker("stop", "--time", "1", self.name)
+
+    def start(self) -> None:
+        _docker("start", self.name)
         self.wait_until_ready()
 
     def wait_until_ready(self) -> None:
@@ -105,8 +108,7 @@ def run_redis(
     try:
         for file in files:
             _docker("cp", str(file), f"{server.name}:{CONTAINER_DIR}/{file.name}")
-        _docker("start", server.name)
-        server.wait_until_ready()
+        server.start()
         yield server
     finally:
         _docker("rm", "--force", "--volumes", server.name)

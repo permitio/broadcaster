@@ -119,8 +119,11 @@ async def test_restart_ends_the_subscriber_and_publishing_recovers() -> None:
                 Broadcast(server.url) as listening,
                 listening.subscribe("chatroom") as subscriber,
             ):
-                server.restart()
+                server.stop()
                 await _assert_ends(subscriber)
+                with pytest.raises(RedisConnectionError):
+                    await within(publishing.publish("chatroom", "nobody is there"))
+                server.start()
 
             async with (
                 Broadcast(server.url) as listening,
@@ -334,6 +337,51 @@ async def test_a_cancelled_subscribe_leaves_no_subscription(server: RedisServer)
         async with broadcast.subscribe("next"):
             channels = server.cli("PUBSUB", "CHANNELS").split()
     assert sorted(channels) == ["next", "other"]
+
+
+async def test_a_subscribe_that_redis_refuses_after_it_was_cancelled(server: RedisServer) -> None:
+    async def subscribe() -> None:
+        async with broadcast.subscribe("forbidden"):
+            pass
+
+    async with Broadcast(server.url) as broadcast, broadcast.subscribe("allowed") as subscriber:
+        server.cli("ACL", "SETUSER", "default", "resetchannels", "&allowed")
+        try:
+            server.pause()
+            try:
+                subscribing = asyncio.create_task(subscribe())
+                await asyncio.sleep(0.2)
+                subscribing.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await within(subscribing)
+            finally:
+                server.unpause()
+            # The refusal that nobody waits for must not end the other subscriber.
+            await broadcast.publish("allowed", "still here")
+            assert await receive(subscriber, 1) == ["still here"]
+            with pytest.raises(NoPermissionError):
+                await within(subscribe())
+        finally:
+            server.cli("ACL", "SETUSER", "default", "allchannels")
+
+
+async def test_a_subscribe_that_a_silent_redis_does_not_confirm(
+    server: RedisServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(redis_backend, "SUBSCRIBE_TIMEOUT_SECONDS", 0.3)
+    async with Broadcast(server.url) as broadcast, broadcast.subscribe("other") as other:
+        server.pause()
+        try:
+            with pytest.raises(RedisTimeoutError, match="confirm a SUBSCRIBE within"):
+                async with broadcast.subscribe("chatroom"):
+                    pass
+        finally:
+            server.unpause()
+        async with broadcast.subscribe("chatroom") as subscriber:
+            await broadcast.publish("chatroom", "confirmed")
+            await broadcast.publish("other", "hello")
+            assert await receive(subscriber, 1) == ["confirmed"]
+            assert await receive(other, 1) == ["hello"]
 
 
 async def test_connections_the_kernel_gives_up_on(
