@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import ssl
 from urllib.parse import urlparse
 
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, TopicPartition
@@ -41,16 +42,24 @@ class KafkaBackend(BroadcastBackend):
         self._ssl_capath = os.environ.get("KAFKA_SSL_CAPATH")
         self._ssl_certfile = os.environ.get("KAFKA_SSL_CERTFILE")
         self._ssl_context = (
-            create_ssl_context(
+            self._create_ssl_context() if self._security_protocol in ["SSL", "SASL_SSL"] else None
+        )
+
+    def _create_ssl_context(self) -> ssl.SSLContext:
+        try:
+            return create_ssl_context(
                 cafile=self._ssl_cafile,
                 capath=self._ssl_capath,
                 certfile=self._ssl_certfile,
                 keyfile=self._ssl_keyfile,
                 password=self._ssl_keypassword,
             )
-            if self._security_protocol in ["SSL", "SASL_SSL"]
-            else None
-        )
+        except OSError as error:
+            # The error of a missing file does not say which file.
+            raise ValueError(
+                "The files that KAFKA_SSL_CAFILE, KAFKA_SSL_CAPATH, KAFKA_SSL_CERTFILE and "
+                f"KAFKA_SSL_KEYFILE name cannot be used: {error}"
+            ) from error
 
     @override
     async def connect(self) -> None:

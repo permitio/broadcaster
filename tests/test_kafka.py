@@ -169,3 +169,14 @@ async def test_a_failed_cleanup_does_not_hide_why_connect_failed(
     monkeypatch.setattr(AIOKafkaProducer, "stop", stop_and_fail)
     with pytest.raises(OSError, match="the consumer cannot connect"):
         await within(Broadcast(KAFKA_URL).connect())
+
+
+@pytest.mark.parametrize("variable", ["KAFKA_SSL_CAFILE", "KAFKA_SSL_CERTFILE"])
+def test_tls_files_that_cannot_be_read_are_refused_with_a_clear_error(
+    monkeypatch: pytest.MonkeyPatch, variable: str
+) -> None:
+    monkeypatch.setenv("KAFKA_SECURITY_PROTOCOL", "SSL")
+    monkeypatch.setenv(variable, "/no/such/file")
+    with pytest.raises(ValueError, match=variable) as raised:
+        Broadcast(KAFKA_URL)
+    assert isinstance(raised.value.__cause__, OSError)
