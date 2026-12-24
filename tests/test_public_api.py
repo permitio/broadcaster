@@ -77,3 +77,9 @@ async def test_an_application_uses_a_broadcast_with_its_types(
 async def test_entering_a_subclass_keeps_its_type() -> None:
     async with CustomBroadcast("custom://") as bus:
         assert_type(bus, CustomBroadcast)
+
+
+async def test_only_the_type_check_refuses_a_message_that_is_not_text() -> None:
+    async with asyncio.timeout(5), Broadcast("memory://") as bus, bus.subscribe("a") as subscriber:
+        await bus.publish("a", 1)  # ty: ignore[invalid-argument-type]  # what this test is about.
+        assert (await subscriber.get()).message == 1

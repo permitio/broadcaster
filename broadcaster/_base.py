@@ -178,7 +178,7 @@ class Broadcast:
             raise BroadcastDisconnected("The broadcast is not connected")
         return self._connection
 
-    async def publish(self, channel: str, message: Any) -> None:  # noqa: ANN401 - backend payload.
+    async def publish(self, channel: str, message: str) -> None:
         """Publish a message to a channel.
 
         Args:

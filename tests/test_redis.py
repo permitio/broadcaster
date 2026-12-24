@@ -297,7 +297,7 @@ async def test_message_that_is_not_text_is_skipped(server: RedisServer) -> None:
         Broadcast(server.url) as broadcast,
         broadcast.subscribe("chatroom") as subscriber,
     ):
-        await broadcast.publish("chatroom", b"\xff\xfe")
+        await broadcast.publish("chatroom", b"\xff\xfe")  # ty: ignore[invalid-argument-type]  # no text on purpose.
         await broadcast.publish("chatroom", "héllo")
         assert await receive(subscriber, 1) == ["héllo"]
 

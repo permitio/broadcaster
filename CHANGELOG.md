@@ -27,6 +27,7 @@ See the [upgrade guide](MIGRATION.md) for what to check before you upgrade.
 - Pulsar: end subscribers when a receiver fails. Start each connection with an empty queue.
 - Type subscribers as async iterators of `Event`, and export `Subscriber` and
   `Unsubscribed`.
+- Annotate the message of `publish()` as `str`. Only type checkers notice.
 - Build with `uv_build` from `pyproject.toml` instead of `setup.py`.
 
 ## 0.2.7
