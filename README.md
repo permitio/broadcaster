@@ -192,8 +192,11 @@ Keep the logger `aiokafka` at `INFO` or higher in production. `DEBUG` is for dev
 
 A channel is a Pulsar topic. Each `Broadcast` has a reader of its own for it, which starts at
 the first message published after `subscribe()` returned and leaves no subscription on the
-broker. Messages of a partitioned topic are in order within a partition only. After a lost
-connection, messages can be missing or arrive twice.
+broker. To find that place, `subscribe()` creates a subscription `broadcast_position_<id>` and
+deletes it again. Messages of a partitioned topic are in order within a partition only.
+
+After a lost connection the reader goes on where it was, and a message can arrive twice. On a
+partitioned topic, a reader that has had no message yet misses those published meanwhile.
 
 The backend connects without TLS or authentication, and uses only the host and port of the
 URL. Credentials, a query or a fragment in it raise `ValueError`. `connect()` does not contact
@@ -241,7 +244,7 @@ time are slower than `publish()`, whose messages share batches.
 ## Handle an interrupted subscription
 
 The Kafka and Pulsar clients reconnect by themselves, and subscribers wait until they do. With
-Pulsar, messages from the time in between can be missing, and no error tells you.
+Pulsar, messages from the time in between [can be missing](#pulsar), and no error tells you.
 
 Redis and PostgreSQL subscriptions end when their connection is lost. Whenever a `Broadcast`
 stops receiving events, every subscriber gets its queued events first and then ends.

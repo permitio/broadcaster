@@ -48,6 +48,20 @@ class FakeReader:
         self.incoming.put(RuntimeError("AlreadyClosed"))
 
 
+class FakeConsumer:
+    def __init__(self, last_message_id: object) -> None:
+        self._last_message_id = last_message_id
+        self.unsubscribed = False
+
+    def get_last_message_id(self) -> object:
+        if isinstance(self._last_message_id, Exception):
+            raise self._last_message_id
+        return self._last_message_id
+
+    def unsubscribe(self) -> None:
+        self.unsubscribed = True
+
+
 class FakeProducer:
     def __init__(self, reader: FakeReader) -> None:
         self._reader = reader
@@ -67,13 +81,21 @@ class FakeClient:
     def __init__(self) -> None:
         self.readers: dict[str, FakeReader] = {}
         self.producers: list[FakeProducer] = []
+        self.consumers: list[FakeConsumer] = []
+        self.last_message_id: object = "last message"
+        self.reads_after: list[object] = []
         self.closed = False
         # The broker answers while this is set.
         self.answering = threading.Event()
         self.answering.set()
 
-    def create_reader(self, channel: str, _start: object) -> FakeReader:
+    def subscribe(self, _channel: str, _name: str, **_options: object) -> FakeConsumer:
         self.answering.wait(timeout=10)
+        self.consumers.append(FakeConsumer(self.last_message_id))
+        return self.consumers[-1]
+
+    def create_reader(self, channel: str, start: object) -> FakeReader:
+        self.reads_after.append(start)
         return self.readers.setdefault(channel, FakeReader())
 
     def create_producer(self, channel: str, **_options: object) -> FakeProducer:
@@ -142,6 +164,31 @@ async def test_a_message_that_is_not_text_is_skipped(client: FakeClient) -> None
         client.readers["one"].incoming.put(b"\xff")
         await broadcast.publish("one", "text")
         assert await receive(subscriber, 1) == ["text"]
+
+
+async def test_a_reader_starts_after_the_last_message_of_its_topic(client: FakeClient) -> None:
+    # A reader at "latest" that reconnects before its first message skips what came meanwhile.
+    async with Broadcast("pulsar://localhost") as broadcast, broadcast.subscribe("one"):
+        assert client.reads_after == ["last message"]
+        assert [consumer.unsubscribed for consumer in client.consumers] == [True]
+
+
+async def test_a_reader_of_a_partitioned_topic_starts_at_latest(client: FakeClient) -> None:
+    import pulsar  # noqa: PLC0415
+
+    client.last_message_id = pulsar.OperationNotSupported()
+    async with Broadcast("pulsar://localhost") as broadcast, broadcast.subscribe("one"):
+        assert client.reads_after == [pulsar.MessageId.latest]
+        assert [consumer.unsubscribed for consumer in client.consumers] == [True]
+
+
+async def test_a_failed_subscribe_leaves_no_subscription(client: FakeClient) -> None:
+    client.last_message_id = RuntimeError("no answer")
+    async with Broadcast("pulsar://localhost") as broadcast:
+        with pytest.raises(RuntimeError, match="no answer"):
+            async with broadcast.subscribe("one"):
+                pass
+    assert [consumer.unsubscribed for consumer in client.consumers] == [True]
 
 
 async def test_leaving_a_channel_closes_its_reader_quietly(

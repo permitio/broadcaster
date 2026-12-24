@@ -5,8 +5,9 @@ import threading
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
-from typing import Any
+from typing import Any, cast
 from urllib.parse import ParseResult, urlparse
+from uuid import uuid4
 
 import pulsar
 
@@ -52,6 +53,24 @@ async def _close_when_open(
     await _wait_for(opening)
     if not _failed(opening):
         await _close(opening.result())
+
+
+def _open_reader(client: pulsar.Client, channel: str) -> pulsar.Reader:
+    """Open a reader for what is published from now on.
+
+    A reader that starts at "latest" does so again when it reconnects before its first message,
+    and skips what was published meanwhile. So it starts after the last message instead. Only a
+    consumer can name that one, and not for a partitioned topic.
+    """
+    consumer = client.subscribe(channel, f"broadcast_position_{uuid4().hex}", receiver_queue_size=1)
+    try:
+        start = consumer.get_last_message_id()
+    except pulsar.OperationNotSupported:
+        start = pulsar.MessageId.latest
+    finally:
+        # Left on the broker, the subscription would keep every message from now on.
+        consumer.unsubscribe()
+    return cast("pulsar.Reader", client.create_reader(channel, start))
 
 
 def _send_some(
@@ -147,9 +166,7 @@ class PulsarBackend(BroadcastBackend):
         if channel in self._receiver_tasks:
             return
 
-        opening = asyncio.create_task(
-            asyncio.to_thread(self._client.create_reader, channel, pulsar.MessageId.latest)
-        )
+        opening = asyncio.create_task(asyncio.to_thread(_open_reader, self._client, channel))
         try:
             await asyncio.wait({opening})
         except asyncio.CancelledError:
