@@ -738,6 +738,33 @@ async def test_disconnect_ends_a_subscribe_in_progress_first() -> None:
     assert backend.calls == ["connect", "subscribe a", "disconnect"]
 
 
+async def test_disconnect_waits_for_a_subscribe_that_ends_slowly() -> None:
+    class SlowToStop(FakeBackend):
+        @override
+        async def subscribe(self, channel: str) -> None:
+            try:
+                await super().subscribe(channel)
+            finally:
+                await asyncio.sleep(0.05)
+                self.calls.append("stopped")
+
+    async def subscribe() -> None:
+        async with broadcast.subscribe("a"):
+            pass
+
+    broadcast = Broadcast("memory://")
+    backend = broadcast._backend = SlowToStop()
+    await broadcast.connect()
+    backend.subscribe_gate = asyncio.Event()
+    subscribing = asyncio.create_task(subscribe())
+    await settle()
+    await within(broadcast.disconnect())
+    # The backend is not released while one of its calls still runs.
+    assert backend.calls == ["connect", "subscribe a", "stopped", "disconnect"]
+    with pytest.raises(BroadcastDisconnected):
+        await within(subscribing)
+
+
 async def test_disconnect_ends_an_unsubscribe_in_progress_first() -> None:
     broadcast, backend = make_broadcast()
 
@@ -829,6 +856,27 @@ def test_connect_replaces_a_connection_whose_event_loop_closed(*, cancel_tasks: 
     assert asyncio.run(run()) == "hi"
     assert backend.calls[:3] == ["connect", "disconnect", "connect"]
     # asyncio logs the task that the closed loop left behind: here, not in a later test.
+    gc.collect()
+
+
+def test_connect_does_not_wait_for_a_disconnect_that_a_closed_loop_left_behind() -> None:
+    broadcast, backend = make_broadcast()
+    loop = asyncio.new_event_loop()
+    loop.run_until_complete(broadcast.connect())
+    backend.gate = asyncio.Event()
+    disconnecting = loop.create_task(broadcast.disconnect())
+    loop.run_until_complete(settle())
+    assert not disconnecting.done()
+    loop.close()
+    backend.gate = None
+
+    async def run() -> str:
+        async with broadcast:
+            return await exchange(broadcast)
+
+    assert asyncio.run(run()) == "hi"
+    del disconnecting
+    # asyncio logs the tasks that the closed loop left behind: here, not in a later test.
     gc.collect()
 
 
