@@ -296,6 +296,9 @@ class Broadcast:
     async def publish(self, channel: str, message: str) -> None:
         """Publish a message to a channel.
 
+        A message can arrive twice when the connection breaks before the broker has answered:
+        the Redis backend then sends it again on a new one.
+
         Args:
             channel: The name of the channel, which is a topic in Kafka and Pulsar.
             message: The text to send. What a backend does with anything but a ``str``

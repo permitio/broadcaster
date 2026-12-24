@@ -464,10 +464,14 @@ async def test_a_cancelled_publish_keeps_the_replies_of_the_others_in_step(
     async with Broadcast(server.url) as broadcast, broadcast.subscribe("allowed") as subscriber:
         server.cli("ACL", "SETUSER", "default", "resetchannels", "&allowed")
         try:
-            cancelled = asyncio.create_task(broadcast.publish("allowed", "cancelled"))
-            refused = asyncio.create_task(broadcast.publish("forbidden", "refused"))
-            await asyncio.sleep(0)
-            cancelled.cancel()
+            server.pause()
+            try:
+                cancelled = asyncio.create_task(broadcast.publish("allowed", "cancelled"))
+                refused = asyncio.create_task(broadcast.publish("forbidden", "refused"))
+                await asyncio.sleep(0.1)
+                cancelled.cancel()
+            finally:
+                server.unpause()
             await within(broadcast.publish("allowed", "after"))
             with pytest.raises(NoPermissionError):
                 await within(refused)

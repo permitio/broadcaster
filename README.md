@@ -110,11 +110,14 @@ A `rediss://` URL accepts these options, named as in redis-py.
 every subscriber ends. TCP keepalive (30 seconds idle, 10 between probes, 3 probes) and a
 `PING` after 15 quiet seconds find a server that went silent within 25 seconds.
 
-Publishing uses a connection of its own. A `publish()` that finds this connection dead opens
-a new one and sends the message again. If the connection breaks after Redis received a
-message but before it replied, the message is delivered twice. Publishes at the same time do
-not wait for each other's replies. A `publish()` that takes longer than 10 seconds raises
-`redis.exceptions.TimeoutError`. A message that is not UTF-8 text is skipped, with a warning
+Publishing uses a connection of its own. Publishes at the same time do not wait for each
+other's replies, and arrive in the order of the calls. If the connection breaks, a new one is
+opened, and every message without a reply is sent again, once and in the same order. Those
+that Redis had received already, up to about 1,000, are delivered twice.
+
+A `publish()` raises `redis.exceptions.TimeoutError` when Redis does not take its message
+within 10 seconds, or answers nothing for 10 seconds. The time that it waits behind other
+messages does not count. A received message that is not UTF-8 text is skipped, with a warning
 in the log.
 
 `CLIENT LIST` shows both connections with a `lib-name` such as

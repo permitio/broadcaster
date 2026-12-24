@@ -26,6 +26,8 @@ PUBLISH_TIMEOUT_SECONDS = 10.0
 PING_INTERVAL_SECONDS = 15.0
 PING_TIMEOUT_SECONDS = 10.0
 CLOSE_TIMEOUT_SECONDS = 1.0
+# Sending waits while Redis has this many messages to answer. A batch may go over it.
+MAX_UNANSWERED_MESSAGES = 1000
 
 KEEPALIVE_IDLE_SECONDS = 30
 KEEPALIVE_INTERVAL_SECONDS = 10
@@ -177,7 +179,7 @@ class RedisBackend(BroadcastBackend):
     @override
     async def connect(self) -> None:
         publisher = _Publisher(self._new_connection)
-        await publisher.open()
+        await publisher.connect()
         self._publisher = publisher
         self._subscriber = _Subscriber(self._new_connection)
 
@@ -242,134 +244,209 @@ class RedisBackend(BroadcastBackend):
         )
 
 
-def _count_sent(answers: Sequence[asyncio.Future[None]]) -> int:
-    """Count the messages that Redis took, up to the first that it did not."""
-    for position, answered in enumerate(answers):
-        if not answered.done() or answered.cancelled() or answered.exception():
-            return position
-    return len(answers)
+class _Publish:
+    """The messages of one call, and what Redis has answered to them."""
+
+    def __init__(self, channel: str, messages: Sequence[str]) -> None:
+        self.channel = channel
+        self.messages = messages
+        # How many messages Redis took. The caller cancels it when it is cancelled itself.
+        self.result = asyncio.Future[int]()
+        self.sent_at: float | None = None
+        self.sent_again = False
+        self.unanswered = len(messages)
+        self._taken = 0
+        self._refusal: ResponseError | None = None
+
+    def answer(self, refusal: ResponseError | None) -> None:
+        self.unanswered -= 1
+        self._refusal = self._refusal or refusal
+        if self._refusal is None:
+            self._taken += 1
+        if not self.unanswered:
+            self.finish(self._refusal)
+
+    def finish(self, error: Exception | None) -> None:
+        """End the call with the number of messages up to the first failure, or its error."""
+        if self.result.done():
+            return
+        error = self._refusal or error
+        if self._taken or error is None:
+            self.result.set_result(self._taken)
+        else:
+            self.result.set_exception(error)
+
+    def send_again(self) -> bool:
+        """Prepare for another connection, unless Redis answered or it is the second loss."""
+        if self.sent_again or self.unanswered < len(self.messages):
+            return False
+        self.sent_again = True
+        self.sent_at = None
+        return True
 
 
 class _Publisher:
-    """The publishing connection, and the task that reads the replies to its commands.
+    """The publishing connection, a task that sends, and one that reads the replies.
 
-    Publishers do not wait for each other's replies. At one round trip per message, the last
-    ones of a burst would run into the time limit.
+    Publishers do not wait for each other's replies. At one round trip per message, a burst
+    would take long. One queue keeps the order, also for what goes out again on a new
+    connection.
     """
 
     def __init__(self, new_connection: Callable[[], Connection]) -> None:
         self._new_connection = new_connection
         self._connection: Connection | None = None
+        self._writer: asyncio.Task[None] | None = None
         self._reader: asyncio.Task[None] | None = None
-        # One publisher at a time, so that messages keep their order.
-        self._sending = asyncio.Lock()
-        # Redis answers commands in order: who waits for each reply.
-        self._unanswered: deque[asyncio.Future[None]] = deque()
-        self._replies = 0
+        # The reader, and those that still close a lost connection.
+        self._readers: set[asyncio.Task[None]] = set()
+        self._queue: deque[_Publish] = deque()
+        self._may_send = asyncio.Event()
+        # Redis answers commands in order.
+        self._unanswered: deque[_Publish] = deque()
+        self._unanswered_messages = 0
+        self._answered_at = 0.0
+        self._silence_check: asyncio.TimerHandle | None = None
         self._closed = False
 
-    async def open(self) -> Connection:
-        connection = self._new_connection()
-        await _open(connection)
-        if self._closed:
-            await _close(connection)
-            raise RedisConnectionError("The Redis publishing connection was closed")
-        self._connection = connection
-        self._reader = asyncio.create_task(self._read(connection))
-        return connection
+    async def connect(self) -> None:
+        await self._open()
+        self._writer = asyncio.create_task(self._write())
 
     async def publish(self, channel: str, messages: Sequence[str]) -> int:
         """Send messages, and return how many Redis took, or raise when it is none."""
-        answers: list[asyncio.Future[None]] = []
-        replies = self._replies
-        try:
-            async with _time_limit(PUBLISH_TIMEOUT_SECONDS, "complete a PUBLISH"):
-                reused = self._connection is not None
-                try:
-                    await self._send(channel, messages, answers)
-                except RedisConnectionError:
-                    if not reused or _count_sent(answers):
-                        raise
-                    await self._send(channel, messages, answers)
-        except RedisError as error:
-            if isinstance(error, RedisTimeoutError) and self._replies == replies:
-                # Redis is silent, not slow. The next publish gets a new connection.
-                await self._drop()
-            if sent := _count_sent(answers):
-                return sent
-            raise
-        return len(messages)
-
-    async def _send(
-        self, channel: str, messages: Sequence[str], answers: list[asyncio.Future[None]]
-    ) -> None:
-        """Send messages and wait for the replies, which ``answers`` holds afterwards."""
-        async with self._sending:
-            if self._closed:
-                raise RedisConnectionError("The Redis publishing connection was closed")
-            connection = self._connection or await self.open()
-            # First, because a command that cannot be encoded gets no reply.
-            packed = [
-                part
-                for message in messages
-                for part in connection.pack_command("PUBLISH", channel, message)
-            ]
-            answers[:] = [asyncio.Future[None]() for _ in messages]
-            for answered in answers:
-                # A publisher that is cancelled does not await it, and asyncio would log its error.
-                answered.add_done_callback(lambda done: done.cancelled() or done.exception())
-            self._unanswered.extend(answers)
-            try:
-                await connection.send_packed_command(packed)
-            except BaseException:
-                # redis-py closed the connection, and would open it again for the next command.
-                await self._drop()
-                raise
-        for answered in answers:
-            await answered
+        if self._closed:
+            raise RedisConnectionError("The Redis publishing connection was closed")
+        publish = _Publish(channel, messages)
+        self._queue.append(publish)
+        self._may_send.set()
+        return await publish.result
 
     async def close(self) -> None:
         self._closed = True
+        closed = RedisConnectionError("The Redis publishing connection was closed")
+        self._fail(self._queue, closed)
         try:
             # What was sent may finish. Nothing else is sent.
-            if waiting := [answered for answered in self._unanswered if not answered.done()]:
+            if waiting := [p.result for p in self._unanswered if not p.result.done()]:
                 await asyncio.wait(waiting, timeout=CLOSE_TIMEOUT_SECONDS)
         finally:
-            await self._drop()
+            self._fail(self._unanswered, closed)
+            if self._silence_check is not None:
+                self._silence_check.cancel()
+            tasks = self._readers | ({self._writer} if self._writer is not None else set())
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.wait(tasks)
 
-    async def _drop(self) -> None:
-        """Close the connection, and fail every publish that it has not answered."""
-        connection, self._connection = self._connection, None
-        reader, self._reader = self._reader, None
-        self._fail_unanswered()
-        if connection is None or reader is None:
-            return
-        reader.cancel()
+    def _fail(self, publishes: deque[_Publish], error: Exception) -> None:
+        while publishes:
+            publishes.popleft().finish(error)
+
+    async def _open(self) -> None:
+        connection = self._new_connection()
+        await _open(connection)
+        self._connection = connection
+        self._reader = asyncio.create_task(self._read(connection))
+        self._readers.add(self._reader)
+        self._reader.add_done_callback(self._readers.discard)
+
+    async def _write(self) -> None:
+        while True:
+            await self._may_send.wait()
+            self._may_send.clear()
+            while self._queue and self._unanswered_messages < MAX_UNANSWERED_MESSAGES:
+                if self._queue[0].result.done():
+                    self._queue.popleft()
+                elif self._connection is None:
+                    try:
+                        await self._open()
+                    except Exception as error:  # noqa: BLE001 - goes to those who wait for it.
+                        self._fail(self._queue, error)
+                else:
+                    await self._send(self._connection, self._queue.popleft())
+
+    async def _send(self, connection: Connection, publish: _Publish) -> None:
         try:
-            await asyncio.wait([reader])
-        finally:
-            await _close(connection)
+            packed = [
+                part
+                for message in publish.messages
+                for part in connection.pack_command("PUBLISH", publish.channel, message)
+            ]
+        except Exception as error:  # noqa: BLE001 - goes to the caller, whose text is not valid.
+            publish.finish(error)
+            return
+        self._unanswered.append(publish)
+        self._unanswered_messages += publish.unanswered
+        try:
+            async with _time_limit(PUBLISH_TIMEOUT_SECONDS, "complete a PUBLISH"):
+                await connection.send_packed_command(packed)
+        except Exception as error:  # noqa: BLE001 - whatever it is, the next publish has to work.
+            if isinstance(error, RedisTimeoutError):
+                publish.finish(error)
+            self._give_up(connection, error)
+            return
+        publish.sent_at = asyncio.get_running_loop().time()
+        if self._silence_check is None:
+            self._check_silence()
 
-    def _fail_unanswered(self) -> None:
-        for answered in self._unanswered:
-            if not answered.done():
-                answered.set_exception(
-                    RedisConnectionError("The Redis publishing connection is lost")
-                )
-        self._unanswered.clear()
+    def _check_silence(self) -> None:
+        """Give up a connection on which Redis answers nothing for the whole time limit.
+
+        The time that a publish waits for its turn, or behind others that Redis answers, does
+        not count.
+        """
+        self._silence_check = None
+        if not self._unanswered or self._unanswered[0].sent_at is None:
+            return
+        loop = asyncio.get_running_loop()
+        silent_since = max(self._answered_at, self._unanswered[0].sent_at)
+        left = silent_since + PUBLISH_TIMEOUT_SECONDS - loop.time()
+        if left > 0:
+            self._silence_check = loop.call_later(left, self._check_silence)
+            return
+        error = RedisTimeoutError(
+            f"Redis did not complete a PUBLISH within {PUBLISH_TIMEOUT_SECONDS:g} s"
+        )
+        self._fail(self._unanswered, error)
+        self._fail(self._queue, error)
+        if self._connection is not None:
+            self._give_up(self._connection, error)
+
+    def _give_up(self, connection: Connection, error: Exception) -> None:
+        if self._connection is connection and self._reader is not None:
+            self._reader.cancel()
+            self._lose(error)
+
+    def _lose(self, error: Exception) -> None:
+        """Forget the connection. What it did not answer goes out again, once and first."""
+        self._connection = None
+        lost, self._unanswered = self._unanswered, deque()
+        self._unanswered_messages = 0
+        for publish in reversed(lost):
+            if not self._closed and publish.send_again():
+                self._queue.appendleft(publish)
+            else:
+                publish.finish(error)
+        self._may_send.set()
 
     async def _read(self, connection: Connection) -> None:
         try:
             await self._receive(connection)
         except Exception as error:  # noqa: BLE001 - whatever ends the reader ends the connection.
             logger.debug("Lost the Redis publishing connection: %s", type(error).__name__)
-            self._connection = self._reader = None
-            self._fail_unanswered()
-            await connection.disconnect(nowait=True)
+            if self._connection is connection:
+                self._lose(error)
+        finally:
+            if self._connection is connection:
+                self._connection = None
+                await _close(connection)
+            else:
+                await connection.disconnect(nowait=True)
 
     async def _receive(self, connection: Connection) -> None:
         while True:
-            waiting = bool(self._unanswered)
             try:
                 reply = await connection.read_response(
                     timeout=PUBLISH_TIMEOUT_SECONDS, disconnect_on_error=False
@@ -379,19 +456,16 @@ class _Publisher:
                 continue
             if reply is not None:
                 self._answer(None)
-            elif waiting:
-                # A publisher with a shorter limit of its own has given up already.
-                raise RedisTimeoutError("Redis did not answer a PUBLISH")
 
     def _answer(self, refusal: ResponseError | None) -> None:
-        self._replies += 1
-        answered = self._unanswered.popleft()
-        if answered.done():
-            return
-        if refusal is None:
-            answered.set_result(None)
-        else:
-            answered.set_exception(refusal)
+        self._answered_at = asyncio.get_running_loop().time()
+        publish = self._unanswered[0]
+        publish.answer(refusal)
+        self._unanswered_messages -= 1
+        if not publish.unanswered:
+            self._unanswered.popleft()
+        if self._queue:
+            self._may_send.set()
 
 
 class _Subscriber:
