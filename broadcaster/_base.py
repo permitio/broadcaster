@@ -181,6 +181,11 @@ class Broadcast:
     async def publish(self, channel: str, message: Any) -> None:  # noqa: ANN401 - backend payload.
         """Publish a message to a channel.
 
+        Args:
+            channel: The name of the channel, which is a topic in Kafka and Pulsar.
+            message: The text to send. What a backend does with anything but a ``str``
+                differs: Kafka and PostgreSQL refuse it.
+
         Raises:
             BroadcastDisconnected: The broadcast is not connected, or it had subscribers
                 and its listener has ended. A broadcast that only ever published does
