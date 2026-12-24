@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 from broadcaster._backends.base import override
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable
+    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Coroutine
     from types import TracebackType
 
     from broadcaster._backends.base import BroadcastBackend
@@ -148,13 +148,13 @@ class Broadcast:
         if connection is None:
             return
         connection.end(None)
-        await self._release(connection.listener_task)
+        await self._release(connection)
 
-    async def _release(self, listener_task: asyncio.Task[None] | None) -> None:
+    async def _release(self, connection: _Connection | None) -> None:
         async def release() -> None:
-            if listener_task is not None:
-                listener_task.cancel()
-                await asyncio.wait({listener_task})
+            if connection is not None:
+                connection.listener_task.cancel()
+                await asyncio.wait({connection.listener_task, *connection.updates})
             await self._backend.disconnect()
 
         self._release_task = asyncio.create_task(release())
@@ -200,41 +200,42 @@ class Broadcast:
                 ended.
         """
         connection = self._connected()
+        connection.check_listening()
         queue: _Queue = asyncio.Queue()
-        await self._add_queue(connection, channel, queue)
+        # A broker can send events before subscribe() returns.
+        connection.queues.setdefault(channel, set()).add(queue)
         try:
+            await connection.run(self._update(connection, channel), outlives_caller=False)
+            # The listener may have ended while the backend subscribed.
+            connection.check_listening()
+            connection.had_subscribers = True
             yield Subscriber(queue)
         except BaseException:
             await _log_failure("unsubscribe", self._remove_queue(connection, channel, queue))
             raise
         await self._remove_queue(connection, channel, queue)
 
-    async def _add_queue(self, connection: _Connection, channel: str, queue: _Queue) -> None:
-        async with connection.subscribe_lock:
-            connection.check_listening()
-            if channel in connection.queues:
-                connection.queues[channel].add(queue)
-            else:
-                # A broker can send events before subscribe() returns.
-                connection.queues[channel] = {queue}
-                try:
-                    await self._backend.subscribe(channel)
-                    # The listener may have ended while the backend subscribed.
-                    connection.check_listening()
-                except BaseException:
-                    del connection.queues[channel]
-                    raise
-            connection.had_subscribers = True
-
     async def _remove_queue(self, connection: _Connection, channel: str, queue: _Queue) -> None:
         # Before anything that waits, so that a cancelled caller leaves no queue behind.
         connection.queues[channel].discard(queue)
-        queue.put_nowait(None)
-        async with connection.subscribe_lock:
-            if connection.ended or connection.queues.get(channel) != set():
-                return
+        if not connection.queues[channel]:
             del connection.queues[channel]
-            await self._backend.unsubscribe(channel)
+        queue.put_nowait(None)
+        await connection.run(self._update(connection, channel), outlives_caller=True)
+
+    async def _update(self, connection: _Connection, channel: str) -> None:
+        """Subscribe to a channel that has subscribers, unsubscribe from one that has none."""
+        async with connection.update_lock:
+            if connection.ended:
+                return
+            if channel in connection.queues:
+                if connection.channels.get(channel) is not True:
+                    connection.channels[channel] = False
+                    await self._backend.subscribe(channel)
+                    connection.channels[channel] = True
+            elif channel in connection.channels:
+                del connection.channels[channel]
+                await self._backend.unsubscribe(channel)
 
 
 class _Connection:
@@ -244,9 +245,13 @@ class _Connection:
 
     def __init__(self) -> None:
         self.queues: dict[str, set[_Queue]] = {}
+        # The channels that the backend was asked for, and whether it subscribed to them. One
+        # that it did not is unsubscribed too, because the broker may have subscribed to it.
+        self.channels: dict[str, bool] = {}
         # The backend subscribes and unsubscribes one channel at a time, so that a
         # subscribe never overtakes the unsubscribe of the same channel.
-        self.subscribe_lock = asyncio.Lock()
+        self.update_lock = asyncio.Lock()
+        self.updates: set[asyncio.Task[None]] = set()
         self.had_subscribers = False
         self.ended = False
         self.error: Exception | None = None
@@ -260,6 +265,23 @@ class _Connection:
         for queues in self.queues.values():
             for queue in queues:
                 queue.put_nowait(error)
+        for update in self.updates:
+            update.cancel()
+
+    async def run(self, update: Coroutine[Any, Any, None], *, outlives_caller: bool) -> None:
+        """Run an update of the channels, until the connection ends."""
+        task = asyncio.create_task(update)
+        self.updates.add(task)
+        task.add_done_callback(self.updates.discard)
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError:
+            task.add_done_callback(_log_abandoned_failure)
+            if not outlives_caller:
+                task.cancel()
+            raise
+        if not (self.ended and task.cancelled()):
+            task.result()
 
     def check_listening(self) -> None:
         if self.ended:
@@ -274,6 +296,11 @@ async def _log_failure(action: str, cleanup: Awaitable[None]) -> None:
         await cleanup
     except Exception as exc:  # noqa: BLE001 - backends raise their own driver's errors.
         logger.warning("Broadcast %s failed: %s", action, type(exc).__name__)
+
+
+def _log_abandoned_failure(update: asyncio.Task[None]) -> None:
+    if not update.cancelled() and (error := update.exception()) is not None:
+        logger.warning("A cancelled subscriber left a failure: %s", type(error).__name__)
 
 
 class Subscriber:

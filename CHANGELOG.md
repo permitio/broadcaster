@@ -10,7 +10,8 @@ See the [upgrade guide](MIGRATION.md) for what to check before you upgrade.
 - End every subscriber when the backend stops delivering events. A backend failure raises the
   new `BroadcastDisconnected`, a `ConnectionError`. `connect()` can be called again after it.
 - Release the backend on every `disconnect()`, also after a failed or cancelled `connect()`,
-  and unsubscribe when the body of `subscribe()` raises.
+  and unsubscribe when the body of `subscribe()` raises, or when subscribing fails or is
+  cancelled. `disconnect()` ends a `subscribe()` in progress.
 - Raise a `ValueError` with a clear message for an invalid broadcast URL.
 - Redis: replace `asyncio-redis` with `redis`. End subscribers when their connection is lost
   or the server goes silent, publish on a connection of its own, and accept a username, a

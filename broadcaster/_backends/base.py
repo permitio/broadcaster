@@ -31,7 +31,10 @@ class BroadcastBackend(ABC):
 
     @abstractmethod
     async def unsubscribe(self, channel: str, /) -> None:
-        """Stop receiving messages on a channel."""
+        """Stop receiving messages on a channel.
+
+        Also called after a subscribe() that failed or was cancelled.
+        """
 
     @abstractmethod
     async def publish(self, channel: str, message: str) -> None:

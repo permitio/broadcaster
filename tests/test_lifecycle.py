@@ -26,8 +26,9 @@ class FakeBackend(BroadcastBackend):
         self.disconnect_error: Exception | None = None
         self.subscribe_error: Exception | None = None
         self.unsubscribe_error: Exception | None = None
-        # What the calls of the backend wait for, and what unsubscribe alone waits for.
+        # What the calls of the backend wait for, and what one of them alone waits for.
         self.gate: asyncio.Event | None = None
+        self.subscribe_gate: asyncio.Event | None = None
         self.unsubscribe_gate: asyncio.Event | None = None
 
     async def _pass_gate(self) -> None:
@@ -56,10 +57,13 @@ class FakeBackend(BroadcastBackend):
     @override
     async def subscribe(self, channel: str) -> None:
         self.calls.append(f"subscribe {channel}")
+        # A broker acts on a subscribe before the caller hears of it.
+        self.subscribed.add(channel)
         await self._pass_gate()
+        if self.subscribe_gate is not None:
+            await self.subscribe_gate.wait()
         if self.subscribe_error is not None:
             raise self.subscribe_error
-        self.subscribed.add(channel)
 
     @override
     async def unsubscribe(self, channel: str) -> None:
@@ -508,6 +512,130 @@ async def test_a_refused_subscribe_leaves_the_channel_free() -> None:
         async with broadcast.subscribe("a") as subscriber:
             await broadcast.publish("a", "accepted")
             assert (await within(subscriber.get())).message == "accepted"
+
+
+async def test_a_failed_subscribe_is_undone() -> None:
+    broadcast, backend = make_broadcast()
+    backend.subscribe_error = TimeoutError("not confirmed in time")
+    async with broadcast:
+        with pytest.raises(TimeoutError, match="not confirmed"):
+            async with broadcast.subscribe("a"):
+                pass
+        assert backend.subscribed == set()
+
+
+async def test_a_cancelled_subscribe_is_undone() -> None:
+    broadcast, backend = make_broadcast()
+
+    async def subscribe() -> None:
+        async with broadcast.subscribe("a"):
+            pass
+
+    async with broadcast:
+        backend.subscribe_gate = asyncio.Event()
+        task = asyncio.create_task(subscribe())
+        await settle()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await within(task)
+        await settle()
+        assert backend.subscribed == set()
+
+
+@pytest.mark.parametrize("unsubscribe_error", [None, RuntimeError(ERROR_TEXT)])
+async def test_a_subscriber_cancelled_while_it_leaves_still_unsubscribes(
+    caplog: pytest.LogCaptureFixture, unsubscribe_error: Exception | None
+) -> None:
+    broadcast, backend = make_broadcast()
+
+    async def visit() -> None:
+        async with broadcast.subscribe("a"):
+            pass
+
+    async with broadcast, broadcast.subscribe("b"):
+        backend.unsubscribe_gate = asyncio.Event()
+        leaving = asyncio.create_task(visit())
+        await settle()
+        assert backend.calls[-1] == "unsubscribe a"
+        leaving.cancel()
+        await settle()
+        assert leaving.cancelled()
+        backend.unsubscribe_error = unsubscribe_error
+        backend.unsubscribe_gate.set()
+        await settle()
+        backend.unsubscribe_error = None
+        assert backend.subscribed == ({"b"} if unsubscribe_error is None else {"a", "b"})
+    warnings = [r.getMessage() for r in caplog.records]
+    assert len(warnings) == (0 if unsubscribe_error is None else 1)
+    assert ERROR_TEXT not in caplog.text
+
+
+async def test_a_subscriber_cancelled_while_it_waits_to_leave_still_unsubscribes() -> None:
+    broadcast, backend = make_broadcast()
+    leave = asyncio.Event()
+
+    async def visit(channel: str) -> None:
+        async with broadcast.subscribe(channel):
+            await leave.wait()
+
+    async with broadcast:
+        leaving = asyncio.create_task(visit("a"))
+        await settle()
+        backend.subscribe_gate = asyncio.Event()
+        slow = asyncio.create_task(visit("slow"))
+        await settle()
+        leave.set()
+        await settle()
+        leaving.cancel()
+        await settle()
+        assert leaving.cancelled()
+        backend.subscribe_gate.set()
+        await within(slow)
+        assert backend.subscribed == set()
+
+
+# --- subscribe and unsubscribe while the broadcast disconnects ----------------------
+
+
+async def test_disconnect_ends_a_subscribe_in_progress_first() -> None:
+    broadcast, backend = make_broadcast()
+
+    async def subscribe() -> None:
+        async with broadcast.subscribe("a"):
+            pass
+
+    await broadcast.connect()
+    backend.subscribe_gate = asyncio.Event()
+    tasks = [asyncio.create_task(subscribe()) for _ in range(2)]
+    await settle()
+    await within(broadcast.disconnect())
+    results = await within(asyncio.gather(*tasks, return_exceptions=True))
+    assert [type(result) for result in results] == [BroadcastDisconnected] * 2
+    assert backend.calls == ["connect", "subscribe a", "disconnect"]
+
+
+async def test_disconnect_ends_an_unsubscribe_in_progress_first() -> None:
+    broadcast, backend = make_broadcast()
+
+    async def visit() -> None:
+        async with broadcast.subscribe("a"):
+            pass
+
+    await broadcast.connect()
+    backend.unsubscribe_gate = asyncio.Event()
+    leaving = asyncio.create_task(visit())
+    await settle()
+    await within(broadcast.disconnect())
+    await within(leaving)
+
+    # What was left of the old connection must not touch the new one.
+    await broadcast.connect()
+    async with broadcast.subscribe("a") as subscriber:
+        backend.unsubscribe_gate.set()
+        await settle()
+        await broadcast.publish("a", "not deaf")
+        assert (await within(subscriber.get())).message == "not deaf"
+    await broadcast.disconnect()
 
 
 async def test_subclass_that_sets_its_own_backend() -> None:
