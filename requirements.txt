@@ -18,5 +18,5 @@ flake8-bugbear==22.7.1
 flake8-pie==0.16.0
 isort==5.10.1
 mypy==0.971
-pytest==7.1.2
+pytest==9.0.3
 pytest-asyncio==0.19.0
