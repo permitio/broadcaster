@@ -28,6 +28,8 @@ See the [upgrade guide](MIGRATION.md) for what to check before you upgrade.
   from `subscribe()` once the topic is assigned. Refuse credentials in the URL.
 - Kafka, Pulsar and Redis: skip messages that are not UTF-8 text.
 - Pulsar: end subscribers when a receiver fails. Start each connection with an empty queue.
+  Receive each channel in a thread of its own, so that many channels do not block the
+  application. Close the consumer of a cancelled `subscribe()`.
 - Type subscribers as async iterators of `Event`, and export `Subscriber` and
   `Unsubscribed`.
 - Annotate the message of `publish()` as `str`. Only type checkers notice.

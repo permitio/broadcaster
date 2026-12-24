@@ -3,6 +3,8 @@
 import asyncio
 import logging
 import queue
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -49,27 +51,39 @@ class FakeConsumer:
 class FakeProducer:
     def __init__(self, consumer: FakeConsumer) -> None:
         self._consumer = consumer
+        self.closed = False
 
     def send(self, content: bytes) -> None:
         self._consumer.incoming.put(content)
 
     def close(self) -> None:
-        pass
+        self.closed = True
 
 
 class FakeClient:
     def __init__(self) -> None:
         self.consumers: dict[str, FakeConsumer] = {}
+        self.producers: list[FakeProducer] = []
         self.closed = False
+        # The broker answers while this is set.
+        self.answering = threading.Event()
+        self.answering.set()
 
     def subscribe(self, channel: str, **_options: object) -> FakeConsumer:
+        self.answering.wait(timeout=10)
         return self.consumers.setdefault(channel, FakeConsumer())
 
     def create_producer(self, channel: str) -> FakeProducer:
-        return FakeProducer(self.consumers[channel])
+        self.answering.wait(timeout=10)
+        if self.closed:
+            raise RuntimeError("AlreadyClosed")
+        producer = FakeProducer(self.consumers.setdefault(channel, FakeConsumer()))
+        self.producers.append(producer)
+        return producer
 
     def close(self) -> None:
         self.closed = True
+        self.answering.set()
 
 
 @pytest.fixture
@@ -154,3 +168,124 @@ async def test_concurrent_publishes_that_fail_raise_the_error_of_the_driver(
         )
     assert [str(error) for error in errors] == ["no broker"] * 3
     assert client.closed
+
+
+# --- calls at the same time ----------------------------------------------------------
+
+
+async def test_more_channels_than_the_event_loop_has_threads(client: FakeClient) -> None:
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=2))
+    channels = [f"channel-{number}" for number in range(5)]
+
+    async def round_trip(channel: str) -> list[str]:
+        async with broadcast.subscribe(channel) as subscriber:
+            await all_subscribed.wait()
+            await broadcast.publish(channel, channel)
+            return await receive(subscriber, 1)
+
+    all_subscribed = asyncio.Barrier(len(channels))
+    async with Broadcast("pulsar://localhost") as broadcast:
+        received = await within(asyncio.gather(*map(round_trip, channels)))
+    assert received == [[channel] for channel in channels]
+    assert client.closed
+
+
+async def test_first_publishes_at_the_same_time_share_one_producer(client: FakeClient) -> None:
+    async with (
+        Broadcast("pulsar://localhost") as broadcast,
+        broadcast.subscribe("one") as subscriber,
+    ):
+        client.answering.clear()
+        asyncio.get_running_loop().call_later(0.05, client.answering.set)
+        await asyncio.gather(*(broadcast.publish("one", str(number)) for number in range(5)))
+        assert sorted(await receive(subscriber, 5)) == ["0", "1", "2", "3", "4"]
+    assert [producer.closed for producer in client.producers] == [True]
+
+
+async def test_a_cancelled_first_publish_leaves_its_producer_for_the_next(
+    client: FakeClient,
+) -> None:
+    async with Broadcast("pulsar://localhost") as broadcast:
+        client.answering.clear()
+        publishing = asyncio.create_task(broadcast.publish("one", "cancelled"))
+        await asyncio.sleep(0.05)
+        publishing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await within(publishing)
+        client.answering.set()
+        await within(broadcast.publish("one", "next"))
+    assert [producer.closed for producer in client.producers] == [True]
+
+
+async def test_a_producer_that_cannot_be_created_is_tried_again(
+    client: FakeClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(_channel: str) -> None:
+        raise RuntimeError("no such topic")
+
+    async with (
+        Broadcast("pulsar://localhost") as broadcast,
+        broadcast.subscribe("one") as subscriber,
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(client, "create_producer", refuse)
+            publishing = [broadcast.publish("one", "lost") for _ in range(2)]
+            results = await asyncio.gather(*publishing, return_exceptions=True)
+            assert [str(result) for result in results] == ["no such topic"] * 2
+        await broadcast.publish("one", "again")
+        assert await receive(subscriber, 1) == ["again"]
+
+
+async def test_a_cancelled_subscribe_closes_its_consumer(client: FakeClient) -> None:
+    async def subscribe() -> None:
+        async with broadcast.subscribe("one"):
+            pass
+
+    async with Broadcast("pulsar://localhost") as broadcast:
+        client.answering.clear()
+        subscribing = asyncio.create_task(subscribe())
+        await asyncio.sleep(0.05)
+        subscribing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await within(subscribing)
+        client.answering.set()
+        async with asyncio.timeout(5):
+            # A consumer left open takes its share of the messages of the channel.
+            while "one" not in client.consumers or not client.consumers["one"].closed:  # noqa: ASYNC110
+                await asyncio.sleep(0.01)
+
+
+async def test_a_cancelled_first_publish_that_fails_does_not_fail_the_next(
+    client: FakeClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(_channel: str) -> None:
+        client.answering.wait(timeout=10)
+        raise RuntimeError("no such topic")
+
+    async with Broadcast("pulsar://localhost") as broadcast:
+        client.answering.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(client, "create_producer", refuse)
+            publishing = asyncio.create_task(broadcast.publish("one", "cancelled"))
+            await asyncio.sleep(0.05)
+        publishing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await within(publishing)
+        client.answering.set()
+        await asyncio.sleep(0.05)
+        await within(broadcast.publish("one", "next"))
+
+
+async def test_disconnect_ends_a_publish_that_waits_for_the_broker(client: FakeClient) -> None:
+    broadcast = Broadcast("pulsar://localhost")
+    await broadcast.connect()
+    await broadcast.publish("one", "sent")
+    client.answering.clear()
+    publishing = [asyncio.create_task(broadcast.publish("two", "late")) for _ in range(2)]
+    await asyncio.sleep(0.05)
+    publishing[0].cancel()
+    await within(broadcast.disconnect())
+    with pytest.raises(RuntimeError, match="AlreadyClosed"):
+        await within(publishing[1])
+    assert client.closed
+    assert [producer.closed for producer in client.producers] == [True]

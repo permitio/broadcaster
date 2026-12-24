@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import ParseResult, urlparse
 
 import pulsar
@@ -26,6 +27,18 @@ async def _close(resource: pulsar.Producer | pulsar.Consumer | pulsar.Client) ->
         logger.warning("Pulsar cleanup failed (%s)", type(exc).__name__)
 
 
+def _failed(opening: asyncio.Task[pulsar.Producer] | asyncio.Task[pulsar.Consumer]) -> bool:
+    return opening.done() and (opening.cancelled() or opening.exception() is not None)
+
+
+async def _close_when_open(
+    opening: asyncio.Task[pulsar.Producer] | asyncio.Task[pulsar.Consumer],
+) -> None:
+    await asyncio.wait({opening})
+    if not _failed(opening):
+        await _close(opening.result())
+
+
 class PulsarBackend(BroadcastBackend):
     """Receive messages from all subscribed Pulsar topics via a shared queue."""
 
@@ -35,9 +48,11 @@ class PulsarBackend(BroadcastBackend):
         self._service_url = f"pulsar://{host}:{_port_of(parsed_url) or 6650}"
         self._max_queue_size = max_queue_size
         self._client: pulsar.Client | None = None
-        self._producers: dict[str, pulsar.Producer] = {}
+        self._producers: dict[str, asyncio.Task[pulsar.Producer]] = {}
         self._consumers: dict[str, pulsar.Consumer] = {}
         self._receiver_tasks: dict[str, asyncio.Task[None]] = {}
+        # asyncio itself keeps no task alive.
+        self._closing: set[asyncio.Task[None]] = set()
 
     @override
     async def connect(self) -> None:
@@ -52,13 +67,18 @@ class PulsarBackend(BroadcastBackend):
     async def disconnect(self) -> None:
         if self._client is None:
             return
+        client, self._client = self._client, None
+        producers, self._producers = self._producers, {}
         for channel in tuple(self._consumers):
             await self.unsubscribe(channel)
-        for producer in self._producers.values():
-            await _close(producer)
-        self._producers.clear()
-        await _close(self._client)
-        self._client = None
+        for creating in producers.values():
+            if creating.done():
+                await _close_when_open(creating)
+        # Also ends what still waits for the broker.
+        await _close(client)
+        for creating in producers.values():
+            await asyncio.wait({creating})
+            _failed(creating)  # Retrieves its error, which asyncio would log otherwise.
 
     @override
     async def subscribe(self, channel: str) -> None:
@@ -67,13 +87,23 @@ class PulsarBackend(BroadcastBackend):
         if channel in self._consumers:
             return
 
-        consumer = await asyncio.to_thread(
-            self._client.subscribe,
-            channel,
-            subscription_name=f"broadcast_subscription_{channel}",
-            consumer_type=pulsar.ConsumerType.Shared,
+        opening = asyncio.create_task(
+            asyncio.to_thread(
+                self._client.subscribe,
+                channel,
+                subscription_name=f"broadcast_subscription_{channel}",
+                consumer_type=pulsar.ConsumerType.Shared,
+            )
         )
-        self._consumers[channel] = consumer
+        try:
+            await asyncio.wait({opening})
+        except asyncio.CancelledError:
+            # The thread goes on. Left open, its consumer would take messages of the channel.
+            closing = asyncio.create_task(_close_when_open(opening))
+            self._closing.add(closing)
+            closing.add_done_callback(self._closing.discard)
+            raise
+        self._consumers[channel] = consumer = opening.result()
         self._receiver_tasks[channel] = asyncio.create_task(self._receiver(channel, consumer))
 
     @override
@@ -92,18 +122,20 @@ class PulsarBackend(BroadcastBackend):
         if self._client is None:
             raise RuntimeError("Not connected to Pulsar broker")
 
-        if channel not in self._producers:
-            self._producers[channel] = await asyncio.to_thread(
-                self._client.create_producer, channel
+        creating = self._producers.get(channel)
+        if creating is None or _failed(creating):
+            # A task, which publishes at the same time share and a cancelled one leaves behind.
+            creating = self._producers[channel] = asyncio.create_task(
+                asyncio.to_thread(self._client.create_producer, channel)
             )
-        producer = self._producers[channel]
+        await asyncio.wait({creating})
         try:
-            await asyncio.to_thread(producer.send, str(message).encode())
+            await asyncio.to_thread(creating.result().send, str(message).encode())
         except Exception:
             # Another publish that failed on this producer may have replaced it already.
-            if self._producers.get(channel) is producer:
+            if self._producers.get(channel) is creating:
                 del self._producers[channel]
-                await _close(producer)
+                await _close_when_open(creating)
             raise
 
     @override
@@ -121,9 +153,13 @@ class PulsarBackend(BroadcastBackend):
         The Pulsar client reconnects by itself, so an error here means that the consumer
         is of no more use. It is passed on too, and ends every subscriber.
         """
+        # receive() holds its thread until a message comes. A few channels would take every
+        # thread that the event loop has for all else, publishing and DNS lookups included.
+        thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="broadcaster-pulsar")
+        loop = asyncio.get_running_loop()
         try:
             while True:
-                message = await asyncio.to_thread(consumer.receive)
+                message = await loop.run_in_executor(thread, consumer.receive)
                 await asyncio.to_thread(consumer.acknowledge, message)
                 try:
                     content = message.data().decode()
@@ -133,3 +169,5 @@ class PulsarBackend(BroadcastBackend):
                 await self._shared_queue.put(Event(channel=channel, message=content))
         except Exception as exc:  # noqa: BLE001 - the driver's errors have no common base.
             await self._shared_queue.put(exc)
+        finally:
+            thread.shutdown(wait=False)
