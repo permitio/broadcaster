@@ -28,7 +28,8 @@ See the [upgrade guide](MIGRATION.md) for what to check before you upgrade.
   one operation at a time on a connection, and wait at most 10 seconds for the server to
   answer it. Let a publish in progress finish on `disconnect()`, and wait at most 10 seconds
   for a connection to be released. Replace idle connections after one is lost. Limit how long
-  unacknowledged data waits on Linux.
+  unacknowledged data waits on Linux. Refuse to subscribe to a channel name of more than
+  63 bytes.
 - Kafka: keep the other channels, and their position, when a channel is added or left. Return
   from `subscribe()` once the topic is assigned. Refuse credentials in the URL.
 - Kafka, Pulsar and Redis: skip messages that are not UTF-8 text.

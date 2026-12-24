@@ -17,6 +17,8 @@ logger = logging.getLogger(__name__)
 
 MAX_POOL_SIZE_VARIABLE = "BROADCASTER_PG_MAX_POOL_SIZE"
 DEFAULT_MAX_POOL_SIZE = 10
+# The longest name that pg_notify() accepts.
+MAX_CHANNEL_BYTES = 63
 # One for a Broadcast that listens, one ready for another that publishes.
 MIN_POOL_SIZE = 2
 
@@ -243,6 +245,10 @@ class PostgresBackend(BroadcastBackend):
 
     @override
     async def subscribe(self, channel: str) -> None:
+        if len(channel.encode()) > MAX_CHANNEL_BYTES:
+            raise ValueError(
+                f"A Postgres channel name has at most {MAX_CHANNEL_BYTES} bytes, got {channel!r}"
+            )
         async with self._exclusive_connection() as conn:
             await conn.add_listener(channel, self._listener)
 

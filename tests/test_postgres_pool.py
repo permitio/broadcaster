@@ -462,6 +462,20 @@ async def test_disconnect_without_a_connection_does_nothing(database: Database) 
     await database.wait_for_connection_count(2)
 
 
+# --- channel names ---------------------------------------------------------------
+
+
+async def test_a_channel_name_that_is_too_long_is_refused(database: Database) -> None:
+    longest = "é" * 31 + "x"  # 63 bytes
+    async with Broadcast(database.url) as broadcast:
+        async with broadcast.subscribe(longest) as subscriber:
+            await broadcast.publish(longest, "hello")
+            assert await receive(subscriber, 1) == ["hello"]
+        with pytest.raises(ValueError, match="at most 63 bytes"):
+            async with broadcast.subscribe(longest + "x"):
+                pass
+
+
 # --- what Broadcast expects of the backend ------------------------------------------
 
 

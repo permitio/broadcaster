@@ -128,7 +128,7 @@ disconnect. A process that listens with one and publishes with another needs a l
 least 2.
 
 PostgreSQL limits a message to 7,999 bytes and a channel name to 63 bytes. `publish()` raises
-an error for a longer one.
+an error for a longer one, and so does `subscribe()`.
 
 The backend enables TCP keepalive to detect a silent peer during an idle `LISTEN`.
 The defaults are 30 seconds of inactivity, 10 seconds between probes and three missed
