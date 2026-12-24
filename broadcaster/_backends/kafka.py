@@ -2,11 +2,16 @@ import asyncio
 import os
 from urllib.parse import urlparse
 
-from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
+from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, TopicPartition
+from aiokafka.errors import KafkaTimeoutError
 from aiokafka.helpers import create_ssl_context
 
 from broadcaster._backends.base import BroadcastBackend, override
 from broadcaster._base import Event
+
+SUBSCRIBE_TIMEOUT_SECONDS = 40.0
+ASSIGNMENT_POLL_SECONDS = 0.01
+ASSIGNMENT_POLLS = 100
 
 
 class KafkaBackend(BroadcastBackend):
@@ -17,8 +22,12 @@ class KafkaBackend(BroadcastBackend):
         if "@" in parsed_url:
             raise ValueError("Use KAFKA_PLAIN_USERNAME and KAFKA_PLAIN_PASSWORD for credentials")
         self._servers = parsed_url.split(",")
-        self._topics: set[str] = set()
-        self._subscribed = asyncio.Event()
+        self._clients: list[AIOKafkaProducer | AIOKafkaConsumer] = []
+        self._channels: set[str] = set()
+        # The offset after the last message read from each partition.
+        self._next_offsets: dict[TopicPartition, int] = {}
+        # Where to go back to in the partitions that a new subscription moved to their end.
+        self._resume: dict[TopicPartition, int] = {}
         self._security_protocol = os.environ.get("KAFKA_SECURITY_PROTOCOL") or "PLAINTEXT"
         self._sasl_mechanism = os.environ.get("KAFKA_SASL_MECHANISM") or "PLAIN"
         self._sasl_plain_username = os.environ.get("KAFKA_PLAIN_USERNAME")
@@ -42,6 +51,9 @@ class KafkaBackend(BroadcastBackend):
 
     @override
     async def connect(self) -> None:
+        self._channels.clear()
+        self._next_offsets.clear()
+        self._resume.clear()
         self._producer = AIOKafkaProducer(
             bootstrap_servers=self._servers,
             security_protocol=self._security_protocol,
@@ -58,6 +70,7 @@ class KafkaBackend(BroadcastBackend):
             sasl_plain_username=self._sasl_plain_username,
             sasl_plain_password=self._sasl_plain_password,
         )
+        self._clients = [self._producer, self._consumer]
         try:
             await self._producer.start()
             await self._consumer.start()
@@ -67,46 +80,82 @@ class KafkaBackend(BroadcastBackend):
 
     @override
     async def disconnect(self) -> None:
-        try:
-            await self._producer.stop()
-        finally:
-            await self._consumer.stop()
-            self._subscribed.clear()
-            self._topics.clear()
+        clients, self._clients = self._clients, []
+        results = await asyncio.gather(
+            *(client.stop() for client in clients), return_exceptions=True
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
 
     @override
     async def subscribe(self, channel: str) -> None:
-        # Resolve the topic first. Subscribing to a topic during creation can
-        # otherwise leave the consumer without an assignment until its next refresh.
+        """Subscribe to a topic, and return once messages published from now on arrive.
+
+        Raises:
+            KafkaTimeoutError: Kafka did not assign the topic in time.
+            KafkaError: The topic does not exist and is not created on demand, or the
+                user may not read it.
+        """
+        if channel in self._channels:
+            return
+        # Waits for the topic to exist: asking for it creates it, where brokers allow that.
         await self._producer.partitions_for(channel)
-        self._topics.add(channel)
+        self._channels.add(channel)
         try:
-            await self._sync_topics()
+            async with asyncio.timeout(SUBSCRIBE_TIMEOUT_SECONDS):
+                await self._start_reading(channel)
+        except TimeoutError:
+            self._forget(channel)
+            raise KafkaTimeoutError(
+                f"Kafka did not assign the topic {channel!r} within "
+                f"{SUBSCRIBE_TIMEOUT_SECONDS:g} seconds"
+            ) from None
         except BaseException:
-            await self.unsubscribe(channel)
+            self._forget(channel)
             raise
 
     @override
     async def unsubscribe(self, channel: str) -> None:
-        self._topics.discard(channel)
-        await self._sync_topics()
-
-    async def _sync_topics(self) -> None:
-        if not self._topics:
-            self._subscribed.clear()
+        self._forget(channel)
+        if self._channels:
+            await self._update_subscription()
+        else:
             self._consumer.unsubscribe()
-            return
 
-        self._consumer.subscribe(topics=self._topics)
-        self._subscribed.set()
-        # Each topic change resets all assignments. Wait for the new offsets so
-        # messages sent immediately on return are visible on every active topic.
-        async with asyncio.timeout(30):
-            # aiokafka has no assignment callback outside a consumer group.
-            while {tp.topic for tp in self._consumer.assignment()} != self._topics:  # noqa: ASYNC110
-                await asyncio.sleep(0.05)
-            for partition in self._consumer.assignment():
-                await self._consumer.position(partition)
+    def _forget(self, channel: str) -> None:
+        self._channels.discard(channel)
+        for offsets in (self._next_offsets, self._resume):
+            for partition in [p for p in offsets if p.topic == channel]:
+                del offsets[partition]
+
+    async def _start_reading(self, channel: str) -> None:
+        partitions: list[TopicPartition] = []
+        while not partitions:
+            assigned = await self._update_subscription()
+            partitions = [p for p in assigned if p.topic == channel]
+        for partition in partitions:
+            # Without a position, the consumer starts after the messages published until
+            # it gets one.
+            self._next_offsets[partition] = await self._consumer.position(partition)
+
+    async def _update_subscription(self) -> set[TopicPartition]:
+        """Make the consumer read the current channels, and return its partitions.
+
+        A new subscription moves the consumer to the end of every partition, so it goes
+        back to where it was in the ones it had. Where that cannot be done here in time,
+        next_published() does it.
+        """
+        self._resume = dict(self._next_offsets)
+        self._consumer.subscribe(topics=list(self._channels))
+        for _ in range(ASSIGNMENT_POLLS):
+            if self._consumer.assignment():
+                break
+            await asyncio.sleep(ASSIGNMENT_POLL_SECONDS)
+        assigned: set[TopicPartition] = set(self._consumer.assignment())
+        for partition in assigned & set(self._resume):
+            self._consumer.seek(partition, self._resume.pop(partition))
+        return assigned
 
     @override
     async def publish(self, channel: str, message: str) -> None:
@@ -115,8 +164,18 @@ class KafkaBackend(BroadcastBackend):
     @override
     async def next_published(self) -> Event:
         while True:
-            await self._subscribed.wait()
             message = await self._consumer.getone()
+            partition = TopicPartition(message.topic, message.partition)
+            if partition in self._resume:
+                # Read after a new subscription moved the consumer: this message comes
+                # again, after the ones that were skipped.
+                if partition in self._consumer.assignment():
+                    self._consumer.seek(partition, self._resume.pop(partition))
+                continue
+            if message.topic not in self._channels:
+                continue
+            self._next_offsets[partition] = message.offset + 1
             # A null value is a Kafka tombstone, not a text message.
-            if message.value is not None:
-                return Event(channel=message.topic, message=message.value.decode("utf8"))
+            if message.value is None:
+                continue
+            return Event(channel=message.topic, message=message.value.decode("utf8"))

@@ -107,6 +107,10 @@ Set the following environment variables before constructing `Broadcast`.
 - `KAFKA_SSL_CERTFILE`, `KAFKA_SSL_KEYFILE` and `KAFKA_SSL_KEY_PASSWORD` configure a
   client certificate and key.
 
+`subscribe()` returns once Kafka has assigned the topic, so messages published after it
+arrive. A missing topic is created if the brokers allow it (`auto.create.topics.enable`).
+Otherwise `subscribe()` fails after 40 seconds.
+
 See the [aiokafka API][aiokafka] for the underlying client options.
 
 ## Handle an interrupted subscription

@@ -1,0 +1,134 @@
+"""The Kafka backend, against a real broker."""
+
+import asyncio
+import logging
+import os
+import socket
+from uuid import uuid4
+
+import pytest
+from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
+from aiokafka.errors import KafkaError
+
+from broadcaster import Broadcast
+from broadcaster._base import Subscriber
+from tests.helpers import receive, within
+
+pytestmark = [pytest.mark.integration, pytest.mark.kafka]
+
+KAFKA_URL = os.getenv("BROADCASTER_KAFKA_URL", "kafka://localhost:9092")
+
+
+@pytest.fixture
+def topics() -> tuple[str, str]:
+    """Two topics that no earlier test wrote to."""
+    run = uuid4().hex
+    return f"one-{run}", f"two-{run}"
+
+
+async def assert_nothing_arrives(subscriber: Subscriber) -> None:
+    with pytest.raises(TimeoutError):
+        await within(subscriber.get(), 1)
+
+
+async def test_messages_published_right_after_subscribing_arrive(topics: tuple[str, str]) -> None:
+    one, _ = topics
+    async with Broadcast(KAFKA_URL) as broadcast:
+        # The first subscribe creates the topic, the second one finds it.
+        for message in ("first", "second"):
+            async with broadcast.subscribe(one) as subscriber:
+                await broadcast.publish(one, message)
+                assert await receive(subscriber, 1) == [message]
+
+
+async def test_leaving_one_channel_keeps_the_other(topics: tuple[str, str]) -> None:
+    one, two = topics
+    async with Broadcast(KAFKA_URL) as broadcast, broadcast.subscribe(one) as staying:
+        async with broadcast.subscribe(two) as leaving:
+            await broadcast.publish(one, "1")
+            await broadcast.publish(two, "2")
+            assert await receive(staying, 1) == ["1"]
+            assert await receive(leaving, 1) == ["2"]
+        await broadcast.publish(one, "still here")
+        assert await receive(staying, 1) == ["still here"]
+
+
+async def test_other_channels_coming_and_going_lose_and_repeat_nothing(
+    topics: tuple[str, str],
+) -> None:
+    one, two = topics
+    count = 300
+
+    async def publish(publisher: Broadcast) -> None:
+        for number in range(count):
+            await publisher.publish(one, str(number))
+
+    async with (
+        Broadcast(KAFKA_URL) as broadcast,
+        Broadcast(KAFKA_URL) as publisher,
+        broadcast.subscribe(one) as subscriber,
+    ):
+        publishing = asyncio.create_task(publish(publisher))
+        while not publishing.done():
+            await asyncio.sleep(0.01)
+            async with broadcast.subscribe(two):
+                pass
+        await publishing
+        assert await receive(subscriber, count) == [str(number) for number in range(count)]
+        await assert_nothing_arrives(subscriber)
+
+
+async def test_no_message_arrives_from_a_channel_that_was_left(topics: tuple[str, str]) -> None:
+    one, two = topics
+    async with Broadcast(KAFKA_URL) as broadcast:
+        async with broadcast.subscribe(one):
+            pass
+        await broadcast.publish(one, "nobody listens")
+        async with broadcast.subscribe(two) as subscriber:
+            await assert_nothing_arrives(subscriber)
+        async with broadcast.subscribe(one) as subscriber:
+            await assert_nothing_arrives(subscriber)
+            await broadcast.publish(one, "listening again")
+            assert await receive(subscriber, 1) == ["listening again"]
+
+
+async def test_a_failed_connect_leaves_nothing_open_and_logs_nothing_itself(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    unclosed: list[str] = []
+    asyncio.get_running_loop().set_exception_handler(
+        lambda _loop, context: unclosed.append(context["message"])
+    )
+    with socket.socket() as closed_port:
+        closed_port.bind(("127.0.0.1", 0))
+        port = closed_port.getsockname()[1]
+    broadcast = Broadcast(f"kafka://127.0.0.1:{port}")
+    with pytest.raises(KafkaError):
+        await within(broadcast.connect(), 30)
+    await broadcast.disconnect()
+    del broadcast
+    assert unclosed == []
+    ours = [r for r in caplog.records if r.name == "root" or r.name.startswith("broadcaster")]
+    assert [r.getMessage() for r in ours if r.levelno >= logging.WARNING] == []
+    assert [r for r in ours if r.name == "root"] == []
+
+
+async def test_producer_is_stopped_when_the_consumer_does_not_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def refuse(_consumer: AIOKafkaConsumer) -> None:
+        raise OSError("the consumer cannot connect")
+
+    stopped: list[AIOKafkaProducer] = []
+    stop = AIOKafkaProducer.stop
+
+    async def record_stop(producer: AIOKafkaProducer) -> None:
+        await stop(producer)
+        stopped.append(producer)
+
+    monkeypatch.setattr(AIOKafkaConsumer, "start", refuse)
+    monkeypatch.setattr(AIOKafkaProducer, "stop", record_stop)
+    with pytest.raises(OSError, match="the consumer cannot connect"):
+        await within(Broadcast(KAFKA_URL).connect())
+    assert len(stopped) == 1
