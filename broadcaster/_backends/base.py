@@ -8,6 +8,8 @@ else:
     from typing_extensions import override
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from broadcaster._base import Event
 
 
@@ -39,6 +41,14 @@ class BroadcastBackend(ABC):
     @abstractmethod
     async def publish(self, channel: str, message: str) -> None:
         """Send a message to the channel."""
+
+    async def publish_many(self, channel: str, messages: "Sequence[str]") -> None:
+        """Send messages to the channel, in their order.
+
+        A backend overrides this when its broker takes several messages in one round trip.
+        """
+        for message in messages:
+            await self.publish(channel, message)
 
     @abstractmethod
     async def next_published(self) -> "Event | None":

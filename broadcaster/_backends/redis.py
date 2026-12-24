@@ -3,7 +3,7 @@ import contextlib
 import logging
 import re
 from collections import deque
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Iterator, Sequence
 from importlib import metadata
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlsplit
@@ -23,6 +23,9 @@ logger = logging.getLogger(__name__)
 CONNECT_TIMEOUT_SECONDS = 10.0
 SUBSCRIBE_TIMEOUT_SECONDS = 10.0
 PUBLISH_TIMEOUT_SECONDS = 10.0
+# What publish_many() sends before it waits for the replies, in messages and in bytes.
+MAX_PIPELINE_MESSAGES = 1000
+MAX_PIPELINE_SIZE = 1024 * 1024
 PING_INTERVAL_SECONDS = 15.0
 PING_TIMEOUT_SECONDS = 10.0
 CLOSE_TIMEOUT_SECONDS = 1.0
@@ -201,7 +204,16 @@ class RedisBackend(BroadcastBackend):
         """Publish ``message``, on a new connection when the open one turns out to be dead."""
         if self._publisher is None:
             raise RuntimeError("The Redis backend is not connected")
-        await self._publisher.publish(channel, message)
+        await self._publisher.publish(channel, [message])
+
+    @override
+    async def publish_many(self, channel: str, messages: Sequence[str]) -> None:
+        """Publish ``messages`` in pipelines, without a transaction around them."""
+        if self._publisher is None:
+            raise RuntimeError("The Redis backend is not connected")
+        # All of them first, because one that cannot be encoded is refused before any is sent.
+        for pipeline in _pipelines([message.encode() for message in messages]):
+            await self._publisher.publish(channel, pipeline)
 
     @override
     async def next_published(self) -> Event | None:
@@ -227,6 +239,20 @@ class RedisBackend(BroadcastBackend):
         )
 
 
+def _pipelines(messages: Sequence[bytes]) -> Iterator[list[bytes]]:
+    """Split messages so that PUBLISH_TIMEOUT_SECONDS is enough for each part."""
+    pipeline, size = list[bytes](), 0
+    for message in messages:
+        if pipeline and (
+            len(pipeline) == MAX_PIPELINE_MESSAGES or size + len(message) > MAX_PIPELINE_SIZE
+        ):
+            yield pipeline
+            pipeline, size = list[bytes](), 0
+        pipeline.append(message)
+        size += len(message)
+    yield pipeline
+
+
 class _Publisher:
     """The publishing connection, and the task that reads the replies to its commands.
 
@@ -238,7 +264,7 @@ class _Publisher:
         self._new_connection = new_connection
         self._connection: Connection | None = None
         self._reader: asyncio.Task[None] | None = None
-        # One command at a time, so that messages keep their order.
+        # One publisher at a time, so that messages keep their order.
         self._sending = asyncio.Lock()
         # Redis answers commands in order: who waits for each reply.
         self._unanswered: deque[asyncio.Future[None]] = deque()
@@ -255,41 +281,60 @@ class _Publisher:
         self._reader = asyncio.create_task(self._read(connection))
         return connection
 
-    async def publish(self, channel: str, message: str) -> None:
+    async def publish(self, channel: str, messages: Sequence[str | bytes]) -> None:
+        unanswered = deque(messages)
+        refusals: list[ResponseError] = []
         replies = self._replies
         try:
             async with _time_limit(PUBLISH_TIMEOUT_SECONDS, "complete a PUBLISH"):
                 reused = self._connection is not None
                 try:
-                    await self._send(channel, message)
+                    await self._send(channel, unanswered, refusals)
                 except RedisConnectionError:
                     if not reused:
                         raise
-                    await self._send(channel, message)
+                    await self._send(channel, unanswered, refusals)
         except RedisTimeoutError:
             if self._replies == replies:
                 # Redis is silent, not slow. The next publish gets a new connection.
                 await self._drop()
             raise
+        if refusals:
+            raise refusals[0]
 
-    async def _send(self, channel: str, message: str) -> None:
+    async def _send(
+        self, channel: str, unanswered: deque[str | bytes], refusals: list[ResponseError]
+    ) -> None:
+        """Send messages, and take each one away once Redis has answered it."""
         async with self._sending:
             if self._closed:
                 raise RedisConnectionError("The Redis publishing connection was closed")
             connection = self._connection or await self.open()
             # First, because a command that cannot be encoded gets no reply.
-            packed = connection.pack_command("PUBLISH", channel, message)
-            answered = asyncio.Future[None]()
-            # A publisher that is cancelled does not await it, and asyncio would log its error.
-            answered.add_done_callback(lambda done: done.cancelled() or done.exception())
-            self._unanswered.append(answered)
+            packed = [
+                part
+                for message in unanswered
+                for part in connection.pack_command("PUBLISH", channel, message)
+            ]
+            answers = [asyncio.Future[None]() for _ in unanswered]
+            for answered in answers:
+                # A publisher that is cancelled does not await it, and asyncio would log its error.
+                answered.add_done_callback(lambda done: done.cancelled() or done.exception())
+            self._unanswered.extend(answers)
             try:
                 await connection.send_packed_command(packed)
-            except BaseException:
+            except BaseException as error:
                 # redis-py closed the connection, and would open it again for the next command.
                 await self._drop()
-                raise
-        await answered
+                if not isinstance(error, RedisConnectionError):
+                    raise
+                # The answers tell which messages Redis did not get.
+        for answered in answers:
+            try:
+                await answered
+            except ResponseError as refusal:
+                refusals.append(refusal)
+            unanswered.popleft()
 
     async def close(self) -> None:
         self._closed = True

@@ -1,14 +1,18 @@
 import asyncio
 import logging
 import os
+import random
 import re
 import ssl
-from typing import Any
+from collections.abc import Iterator, Sequence
+from typing import Any, cast
 from urllib.parse import urlparse
 
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, TopicPartition
-from aiokafka.errors import KafkaTimeoutError
+from aiokafka.errors import KafkaTimeoutError, MessageSizeTooLargeError
 from aiokafka.helpers import create_ssl_context
+from aiokafka.producer.message_accumulator import BatchBuilder
+from aiokafka.record.default_records import DefaultRecordBatchBuilder
 
 from broadcaster._backends.base import BroadcastBackend, override
 from broadcaster._base import Event
@@ -22,6 +26,8 @@ QUIET_SECONDS_BEFORE_CHECK = 1.0
 # How long a broker holds a request for messages when there are none. Meanwhile it answers
 # nothing else on that connection, so a change of the channels waits for it.
 FETCH_WAIT_MILLISECONDS = 100
+# The largest message the producer takes, in bytes with its overhead. aiokafka's default.
+MAX_REQUEST_SIZE = 1024 * 1024
 
 TOPIC_NAME = re.compile(r"(?!\.{1,2}\Z)[a-zA-Z0-9._-]{1,249}")
 
@@ -81,7 +87,7 @@ class KafkaBackend(BroadcastBackend):
         self._next_offsets.clear()
         self._resume.clear()
         self._updating = asyncio.Lock()
-        self._producer = AIOKafkaProducer(**self._client_options)
+        self._producer = AIOKafkaProducer(**self._client_options, max_request_size=MAX_REQUEST_SIZE)
         self._consumer = AIOKafkaConsumer(
             **self._client_options, fetch_max_wait_ms=FETCH_WAIT_MILLISECONDS
         )
@@ -191,6 +197,40 @@ class KafkaBackend(BroadcastBackend):
     async def publish(self, channel: str, message: str) -> None:
         _check_topic_name(channel)
         await self._producer.send_and_wait(channel, message.encode("utf8"))
+
+    @override
+    async def publish_many(self, channel: str, messages: Sequence[str]) -> None:
+        _check_topic_name(channel)
+        batches = list(self._batches(messages))
+        # Kafka keeps the order within a partition. Without a choice here, each message gets a
+        # random one, like the messages of publish(), out of those that have a leader.
+        partitions = await self._producer.partitions_for(channel)
+        available = self._producer.client.cluster.available_partitions_for_topic(channel)
+        partition = random.choice(list(available or partitions))  # noqa: S311 - not a secret.
+        for batch in batches:
+            # Kafka takes or refuses a batch as a whole. Waiting for each one leaves no gap
+            # when one fails, and costs nothing: aiokafka sends a partition one at a time.
+            await (await self._producer.send_batch(batch, channel, partition=partition))
+
+    def _new_batch(self) -> BatchBuilder:
+        return cast("BatchBuilder", self._producer.create_batch())
+
+    def _batches(self, messages: Sequence[str]) -> Iterator[BatchBuilder]:
+        batch = self._new_batch()
+        for position, message in enumerate(messages):
+            value = message.encode("utf8")
+            size = DefaultRecordBatchBuilder.estimate_size_in_bytes(None, value, [])
+            if size > MAX_REQUEST_SIZE:
+                raise MessageSizeTooLargeError(
+                    f"Message {position} takes {size} bytes, and at most {MAX_REQUEST_SIZE} fit"
+                )
+            if batch.append(timestamp=None, key=None, value=value) is None:
+                yield batch
+                batch = self._new_batch()
+                batch.append(timestamp=None, key=None, value=value)
+        # Closed, so that a publish() at the same time adds nothing to it.
+        batch.close()
+        yield batch
 
     @override
     async def next_published(self) -> Event:

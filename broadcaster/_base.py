@@ -11,7 +11,15 @@ from urllib.parse import urlparse
 from broadcaster._backends.base import override
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine
+    from collections.abc import (
+        AsyncGenerator,
+        AsyncIterator,
+        Awaitable,
+        Callable,
+        Coroutine,
+        Generator,
+        Sequence,
+    )
     from types import TracebackType
 
     from broadcaster._backends.base import BroadcastBackend
@@ -280,11 +288,44 @@ class Broadcast:
             Exception: The error of the broker's driver, when the broker did not take the
                 message.
         """
+        with self._publishing():
+            await self._backend.publish(channel, message)
+
+    async def publish_many(self, channel: str, messages: Sequence[str]) -> None:
+        """Publish messages to a channel, in their order and with few round trips.
+
+        Each message arrives as an event of its own, as if publish() had sent it. An empty
+        sequence does nothing.
+
+        When this raises or is cancelled, the broker may have none, some or all of the
+        messages. It has none when the reason is a message that cannot be encoded, or that
+        is too long for PostgreSQL or Kafka.
+
+        Args:
+            channel: The name of the channel, which is a topic in Kafka and Pulsar.
+            messages: The texts to send.
+
+        Raises:
+            TypeError: ``messages`` is one text, not a sequence of them.
+            BroadcastDisconnected: As publish() does. The errors of the broker's driver
+                are those of publish() too.
+        """
+        if isinstance(messages, str):
+            raise TypeError("publish_many() takes a sequence of messages: use publish() for one")
+        # A copy, because the caller may go on filling its own list meanwhile.
+        messages = list(messages)
+        if not messages:
+            return
+        with self._publishing():
+            await self._backend.publish_many(channel, messages)
+
+    @contextlib.contextmanager
+    def _publishing(self) -> Generator[None]:
         connection = self._connected()
         if connection.had_subscribers:
             connection.check_listening()
         try:
-            await self._backend.publish(channel, message)
+            yield
         except Exception as error:
             if connection.ended:
                 raise BroadcastDisconnected(

@@ -4,7 +4,7 @@ import logging
 import os
 import re
 import socket
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterator, Sequence
 from typing import ClassVar, cast
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -31,6 +31,11 @@ QUIET_SECONDS_BEFORE_CHECK = 15.0
 # Seconds to wait for a publish in progress, and then for the server, when a connection
 # goes back to the pool.
 RELEASE_TIMEOUT = 10.0
+
+# What NOTIFY takes, in bytes.
+MAX_MESSAGE_SIZE = 7999
+# Messages in one transaction of publish_many(), so that COMMAND_TIMEOUT is enough for it.
+MAX_TRANSACTION_MESSAGES = 1000
 
 # TCP keepalive on the Postgres connections.
 #
@@ -158,6 +163,38 @@ def _max_pool_size() -> int:
             f"{MAX_POOL_SIZE_VARIABLE} must be a whole number of at least 1, got {value!r}"
         )
     return size
+
+
+def _check_messages(messages: Sequence[str]) -> None:
+    """Raise what Postgres would, but before any message is sent."""
+    for position, message in enumerate(messages):
+        try:
+            size = len(message.encode())
+        except UnicodeEncodeError:
+            raise asyncpg.DataError(f"Message {position} cannot be encoded as UTF-8") from None
+        if size > MAX_MESSAGE_SIZE:
+            raise asyncpg.InvalidParameterValueError(
+                f"Message {position} has {size} bytes, and Postgres takes {MAX_MESSAGE_SIZE}"
+            )
+        if "\0" in message:
+            raise asyncpg.CharacterNotInRepertoireError(
+                f"Message {position} contains a zero byte, which Postgres does not take"
+            )
+
+
+def _transactions(messages: Sequence[str]) -> Iterator[list[str]]:
+    """Split messages so that none is twice in one transaction.
+
+    Postgres delivers equal messages of one transaction only once.
+    """
+    transaction: dict[str, None] = {}
+    for message in messages:
+        if message in transaction or len(transaction) == MAX_TRANSACTION_MESSAGES:
+            yield list(transaction)
+            transaction = {}
+        transaction[message] = None
+    if transaction:
+        yield list(transaction)
 
 
 class _SharedPool:
@@ -300,6 +337,17 @@ class PostgresBackend(BroadcastBackend):
     async def publish(self, channel: str, message: str) -> None:
         async with self._exclusive_connection() as conn:
             await conn.execute("SELECT pg_notify($1, $2);", channel, message)
+
+    @override
+    async def publish_many(self, channel: str, messages: Sequence[str]) -> None:
+        _check_messages(messages)
+        for transaction in _transactions(messages):
+            async with self._exclusive_connection() as conn:
+                await conn.execute(
+                    "SELECT pg_notify($1, message) FROM unnest($2::text[]) AS message;",
+                    channel,
+                    transaction,
+                )
 
     def _listener(self, _connection: object, _pid: int, channel: str, payload: str) -> None:
         self._listen_queue.put_nowait(Event(channel=channel, message=payload))
