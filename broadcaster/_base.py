@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, Self
@@ -52,9 +53,16 @@ class BroadcastDisconnected(ConnectionError):  # noqa: N818 - named like Unsubsc
     """
 
 
+def _scheme_of(url: str) -> str:
+    with contextlib.suppress(ValueError):
+        return urlparse(url).scheme
+    # Raised here, not in an except block, so that the parser's error is not its context.
+    raise ValueError("The broadcast URL is not valid")
+
+
 def _backend_for(url: str) -> BroadcastBackend:
     """Import only the optional driver selected by the URL."""
-    scheme = urlparse(url).scheme
+    scheme = _scheme_of(url)
     if scheme in ("redis", "rediss"):
         from broadcaster._backends.redis import RedisBackend
 

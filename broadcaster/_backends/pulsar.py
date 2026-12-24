@@ -1,6 +1,7 @@
 import asyncio
+import contextlib
 import logging
-from urllib.parse import urlparse
+from urllib.parse import ParseResult, urlparse
 
 import pulsar
 
@@ -8,6 +9,13 @@ from broadcaster._backends.base import BroadcastBackend, override
 from broadcaster._base import Event
 
 logger = logging.getLogger(__name__)
+
+
+def _port_of(url: ParseResult) -> int | None:
+    with contextlib.suppress(ValueError):
+        return url.port
+    # Raised here, not in an except block, so that the parser's error is not its context.
+    raise ValueError("The port in the Pulsar URL is not valid")
 
 
 async def _close(resource: pulsar.Producer | pulsar.Consumer | pulsar.Client) -> None:
@@ -24,7 +32,7 @@ class PulsarBackend(BroadcastBackend):
     def __init__(self, url: str, max_queue_size: int = 1000) -> None:
         parsed_url = urlparse(url)
         host = parsed_url.hostname or "localhost"
-        self._service_url = f"pulsar://{host}:{parsed_url.port or 6650}"
+        self._service_url = f"pulsar://{host}:{_port_of(parsed_url) or 6650}"
         self._client: pulsar.Client | None = None
         self._producers: dict[str, pulsar.Producer] = {}
         self._consumers: dict[str, pulsar.Consumer] = {}
