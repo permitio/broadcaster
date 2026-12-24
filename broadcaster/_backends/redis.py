@@ -3,9 +3,9 @@ import contextlib
 import logging
 import re
 from collections import deque
-from collections.abc import AsyncGenerator, Callable, Iterable
+from collections.abc import AsyncGenerator, Callable
 from importlib import metadata
-from typing import Any, SupportsIndex
+from typing import Any
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 from redis import DriverInfo
@@ -406,25 +406,28 @@ def _watch_arrivals(connection: Connection) -> Callable[[], bool]:
 
     The answer to a PING comes after the messages before it, and one of them can take long on
     a slow link. Its time also runs out when other code blocks the event loop. redis-py only
-    tells of complete replies.
+    tells of complete replies. The function always says no when it cannot see the bytes.
     """
-    stream = connection._reader  # noqa: SLF001 - redis-py has no public way to the stream.
-    if stream is None:
-        raise RedisConnectionError("The Redis subscriber connection is lost")
-    feed_data = stream.feed_data
     arrived = False
-
-    def watched_feed_data(data: Iterable[SupportsIndex]) -> None:
-        nonlocal arrived
-        arrived = True
-        feed_data(data)
 
     def anything_arrived() -> bool:
         nonlocal arrived
         answer, arrived = arrived, False
         return answer
 
-    stream.feed_data = watched_feed_data
+    try:
+        # Private in redis-py, so another version may not have it.
+        stream: Any = connection._reader  # noqa: SLF001
+        feed_data = stream.feed_data
+
+        def watched_feed_data(data: bytes) -> None:
+            nonlocal arrived
+            arrived = True
+            feed_data(data)
+
+        stream.feed_data = watched_feed_data
+    except AttributeError:
+        logger.debug("Cannot see a large message arrive with this version of redis-py")
     return anything_arrived
 
 

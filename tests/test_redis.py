@@ -2,6 +2,7 @@
 
 import asyncio
 import errno
+import logging
 import socket
 import time
 from collections.abc import Iterator
@@ -493,6 +494,42 @@ async def test_message_that_takes_longer_than_the_ping_timeout(
             else:
                 assert await receive(subscriber, 1) == [message]
         stalled.set()
+
+
+async def test_subscriber_works_when_redis_py_renames_its_stream(
+    server: RedisServer, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    class RenamedStream:
+        def __init__(self, connection: Any) -> None:  # noqa: ANN401
+            self._connection = connection
+
+        def __getattr__(self, name: str) -> Any:  # noqa: ANN401
+            if name == "_reader":
+                raise AttributeError(name)
+            return getattr(self._connection, name)
+
+    new_connection = redis_backend.RedisBackend._new_connection
+    monkeypatch.setattr(
+        redis_backend.RedisBackend,
+        "_new_connection",
+        lambda backend: RenamedStream(new_connection(backend)),
+    )
+    monkeypatch.setattr(redis_backend, "PING_INTERVAL_SECONDS", 0.1)
+    monkeypatch.setattr(redis_backend, "PING_TIMEOUT_SECONDS", 0.3)
+    caplog.set_level(logging.DEBUG, logger=redis_backend.__name__)
+    async with (
+        Broadcast(server.url) as broadcast,
+        broadcast.subscribe("chatroom") as subscriber,
+    ):
+        await asyncio.sleep(0.5)
+        await broadcast.publish("chatroom", "still here")
+        assert await receive(subscriber, 1) == ["still here"]
+        assert [r.levelname for r in caplog.records if "large message" in r.message] == ["DEBUG"]
+        server.pause()
+        try:
+            await _assert_ends(subscriber)
+        finally:
+            server.unpause()
 
 
 async def test_next_published_waits_for_the_first_subscribe(server: RedisServer) -> None:
