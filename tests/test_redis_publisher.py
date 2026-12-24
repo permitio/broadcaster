@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import socket
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
@@ -14,7 +15,8 @@ from broadcaster._backends import redis as redis_backend
 from tests.helpers import within
 
 CHUNK = 65536
-LARGE = 4_000_000
+# More than the buffers of a connection hold: Linux gives the sender up to 4 MiB.
+LARGE = 8_000_000
 
 
 class SlowRedis:
@@ -30,7 +32,10 @@ class SlowRedis:
         self._writers: list[asyncio.StreamWriter] = []
 
     async def start(self) -> None:
-        self._server = await asyncio.start_server(self._serve, "127.0.0.1", 0)
+        listener = socket.create_server(("127.0.0.1", 0))
+        # Otherwise Linux may let the buffer grow until a large message fits.
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, CHUNK)
+        self._server = await asyncio.start_server(self._serve, sock=listener)
         self.url = f"redis://127.0.0.1:{self._server.sockets[0].getsockname()[1]}"
 
     def cut_connections(self) -> None:
