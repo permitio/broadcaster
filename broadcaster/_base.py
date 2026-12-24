@@ -298,7 +298,8 @@ class Broadcast:
         # A broker can send events before subscribe() returns.
         connection.queues.setdefault(channel, set()).add(queue)
         try:
-            await connection.run(self._update(connection, channel), outlives_caller=False)
+            if connection.channels.get(channel) is not True:
+                await connection.run(self._update(connection, channel), outlives_caller=False)
             # The listener may have ended while the backend subscribed.
             connection.check_listening()
             connection.had_subscribers = True
@@ -317,7 +318,8 @@ class Broadcast:
             # What ended the connection is in the queue already, and stays its end.
             return
         queue.put_nowait(None)
-        await connection.run(self._update(connection, channel), outlives_caller=True)
+        if channel not in connection.queues:
+            await connection.run(self._update(connection, channel), outlives_caller=True)
 
     async def _update(self, connection: _Connection, channel: str) -> None:
         """Subscribe to a channel that has subscribers, unsubscribe from one that has none."""

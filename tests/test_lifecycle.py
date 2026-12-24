@@ -578,6 +578,24 @@ async def settle_then(function: Callable[[], Awaitable[str]]) -> str:
     return await function()
 
 
+async def test_sharing_a_channel_does_not_wait_for_another_channel() -> None:
+    broadcast, backend = make_broadcast()
+
+    async def visit(channel: str) -> None:
+        async with broadcast.subscribe(channel):
+            pass
+
+    async with broadcast, broadcast.subscribe("a"):
+        backend.subscribe_gate = asyncio.Event()
+        slow = asyncio.create_task(visit("slow"))
+        await settle()
+        asyncio.get_running_loop().call_later(0.5, backend.subscribe_gate.set)
+        await visit("a")
+        assert not slow.done()
+        await within(slow)
+        assert backend.subscribed == {"a"}
+
+
 async def test_one_of_two_subscribers_leaving_keeps_the_channel() -> None:
     broadcast, backend = make_broadcast()
     async with broadcast:
