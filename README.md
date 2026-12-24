@@ -180,6 +180,9 @@ The backend connects without TLS or authentication, and uses only the host and p
 URL. `connect()` does not contact the broker. The first `subscribe()` or `publish()` does,
 and fails after 30 seconds if there is no answer.
 
+The `pulsar` extra cannot be installed on Python 3.15, because `pulsar-client` has no build
+for it yet.
+
 ## Handle an interrupted subscription
 
 The Kafka and Pulsar clients reconnect by themselves, and subscribers wait until they do.
@@ -193,9 +196,9 @@ stops receiving events, every subscriber gets its queued events first and then e
 
 From then on `subscribe()` raises `BroadcastDisconnected`, and so does `publish()` if the
 `Broadcast` had subscribers. One that only publishes goes on for as long as its backend can,
-and then raises it too.
-Call `connect()` again or make a new `Broadcast`, subscribe again and refresh application
-state from its source of truth. Broadcaster does not replay events missed during the gap.
+and then raises it too. Call `connect()` again or make a new `Broadcast`, subscribe again and
+refresh application state from its source of truth. Broadcaster does not replay events missed
+during the gap.
 
 ```python
 import asyncio
