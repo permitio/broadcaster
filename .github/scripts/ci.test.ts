@@ -232,6 +232,7 @@ esac
   assert.notEqual(run(['redis']).status, 0);
   writeFileSync(join(cwd, 'dist/test.tar.gz'), 'sdist');
   assert.notEqual(run([]).status, 0);
+  assert.notEqual(run(['redis', 'pytest']).status, 0);
   assert.equal(run(['redis']).status, 0);
   const outputs = readFileSync(output, 'utf8');
   assert.match(
