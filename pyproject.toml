@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "permit-broadcaster"
-version = "0.2.7"
+version = "0.3.0"
 description = "Asynchronous broadcast channels for Python applications"
 authors = [{ name = "Permit.io, Ltd.", email = "support@permit.io" }]
 maintainers = [{ name = "Permit.io, Ltd.", email = "support@permit.io" }]

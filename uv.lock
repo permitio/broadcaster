@@ -857,7 +857,7 @@ wheels = [
 
 [[package]]
 name = "permit-broadcaster"
-version = "0.2.7"
+version = "0.3.0"
 source = { editable = "." }
 dependencies = [
     { name = "typing-extensions", marker = "python_full_version < '3.12'" },

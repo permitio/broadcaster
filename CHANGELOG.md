@@ -1,7 +1,30 @@
 # Changelog
 
 This history covers the [Permit.io distribution](https://pypi.org/project/permit-broadcaster/).
-For changes on the development branch, see the [upgrade guide](MIGRATION.md).
+
+## 0.3.0
+
+See the [upgrade guide](MIGRATION.md) for what to check before you upgrade.
+
+- Require Python 3.11 or newer.
+- End every subscriber when the backend stops delivering events. A backend failure raises the
+  new `BroadcastDisconnected`, a `ConnectionError`. `connect()` can be called again after it.
+- Release the backend on every `disconnect()`, also after a failed or cancelled `connect()`,
+  and unsubscribe when the body of `subscribe()` raises.
+- Raise a `ValueError` with a clear message for an invalid broadcast URL.
+- Redis: replace `asyncio-redis` with `redis`. End subscribers when their connection is lost
+  or the server goes silent, publish on a connection of its own, and accept a username, a
+  database number and TLS options in the URL.
+- PostgreSQL: keep one pool per event loop and open it with 2 connections instead of 10. Run
+  one operation at a time on a connection. Wait at most 10 seconds for a connection to be
+  released. Replace idle connections after one is lost. Limit how long unacknowledged data
+  waits on Linux.
+- Kafka: keep the other channels, and their position, when a channel is added or left. Return
+  from `subscribe()` once the topic is assigned. Refuse credentials in the URL.
+- Kafka, Pulsar and Redis: skip messages that are not UTF-8 text.
+- Pulsar: end subscribers when a receiver fails. Start each connection with an empty queue.
+- Type subscribers as async iterators of `Event`, and export `Unsubscribed`.
+- Build with `uv_build` from `pyproject.toml` instead of `setup.py`.
 
 ## 0.2.7
 
