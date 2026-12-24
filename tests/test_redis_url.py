@@ -77,7 +77,8 @@ def test_tls_verification(query: str, cert_reqs: str, *, check_hostname: bool) -
             "ssl_check_hostname",
         ),
         (f"rediss://:{PRIVATE}@localhost?ssl_ca_certs=", "ssl_ca_certs"),
-        (f"rediss://:{PRIVATE}@localhost?ssl_ca_certs=/no/such/file", "TLS options"),
+        (f"rediss://:{PRIVATE}@localhost?ssl_ca_certs=/no/file", "ssl_ca_certs=/no/file"),
+        (f"rediss://:{PRIVATE}@localhost?ssl_certfile={__file__}", f"ssl_certfile={__file__}"),
         (f"rediss://:{PRIVATE}@localhost?ssl_keyfile=/no/such/file", "ssl_certfile"),
     ],
 )

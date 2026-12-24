@@ -132,7 +132,12 @@ def _tls_options(query: dict[str, str]) -> dict[str, Any]:
     try:
         SSLConnection(**options).ssl_context.get()
     except (OSError, ValueError) as error:
-        raise ValueError(f"The TLS options in the Redis URL cannot be used: {error}") from error
+        # The error does not say which file.
+        names = ("ssl_ca_certs", "ssl_certfile", "ssl_keyfile")
+        files = ", ".join(f"{name}={query[name]}" for name in names if name in query)
+        raise ValueError(
+            f"A TLS file of the Redis URL cannot be used ({files}): {error}"
+        ) from error
     return options
 
 
