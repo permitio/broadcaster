@@ -117,8 +117,8 @@ that Redis had received already, up to about 1,000, are delivered twice.
 
 A `publish()` raises `redis.exceptions.TimeoutError` when Redis does not take its message
 within 10 seconds, or answers nothing for 10 seconds. The time that it waits behind other
-messages does not count. A received message that is not UTF-8 text is skipped, with a warning
-in the log.
+messages does not count, but no call takes longer than 60 seconds. A received message that is
+not UTF-8 text is skipped, with a warning in the log.
 
 `CLIENT LIST` shows both connections with a `lib-name` such as
 `redis-py(permit-broadcaster_v<version>)`. A server that refuses `CLIENT SETINFO` works without it.

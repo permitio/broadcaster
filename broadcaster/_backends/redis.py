@@ -23,11 +23,15 @@ logger = logging.getLogger(__name__)
 CONNECT_TIMEOUT_SECONDS = 10.0
 SUBSCRIBE_TIMEOUT_SECONDS = 10.0
 PUBLISH_TIMEOUT_SECONDS = 10.0
+# The limit for a whole publish(), which may wait for its turn behind others.
+PUBLISH_TOTAL_SECONDS = 60.0
 PING_INTERVAL_SECONDS = 15.0
 PING_TIMEOUT_SECONDS = 10.0
 CLOSE_TIMEOUT_SECONDS = 1.0
 # Sending waits while Redis has this many messages to answer. A batch may go over it.
 MAX_UNANSWERED_MESSAGES = 1000
+# Publishes that wait at the same time go out in one write, until it has this many bytes.
+WRITE_BYTES = 65536
 
 KEEPALIVE_IDLE_SECONDS = 30
 KEEPALIVE_INTERVAL_SECONDS = 10
@@ -276,6 +280,10 @@ class _Publish:
         else:
             self.result.set_exception(error)
 
+    def expire(self) -> None:
+        """End the call, and leave the connection to the others, which Redis still answers."""
+        self.finish(RedisTimeoutError("Redis was busy with other messages for too long"))
+
     def send_again(self) -> bool:
         """Prepare for another connection, unless Redis answered or it is the second loss."""
         if self.sent_again or self.unanswered < len(self.messages):
@@ -320,7 +328,11 @@ class _Publisher:
         publish = _Publish(channel, messages)
         self._queue.append(publish)
         self._may_send.set()
-        return await publish.result
+        expiry = asyncio.get_running_loop().call_later(PUBLISH_TOTAL_SECONDS, publish.expire)
+        try:
+            return await publish.result
+        finally:
+            expiry.cancel()
 
     async def close(self) -> None:
         self._closed = True
@@ -357,39 +369,61 @@ class _Publisher:
             await self._may_send.wait()
             self._may_send.clear()
             while self._queue and self._unanswered_messages < MAX_UNANSWERED_MESSAGES:
-                if self._queue[0].result.done():
-                    self._queue.popleft()
-                elif self._connection is None:
+                if self._connection is None:
                     try:
                         await self._open()
                     except Exception as error:  # noqa: BLE001 - goes to those who wait for it.
                         self._fail(self._queue, error)
                 else:
-                    await self._send(self._connection, self._queue.popleft())
+                    await self._send(self._connection)
 
-    async def _send(self, connection: Connection, publish: _Publish) -> None:
-        try:
-            packed = [
-                part
-                for message in publish.messages
-                for part in connection.pack_command("PUBLISH", publish.channel, message)
-            ]
-        except Exception as error:  # noqa: BLE001 - goes to the caller, whose text is not valid.
-            publish.finish(error)
+    async def _send(self, connection: Connection) -> None:
+        sending, packed = self._take_from_queue(connection)
+        if not sending:
             return
-        self._unanswered.append(publish)
-        self._unanswered_messages += publish.unanswered
         try:
             async with _time_limit(PUBLISH_TIMEOUT_SECONDS, "complete a PUBLISH"):
                 await connection.send_packed_command(packed)
         except Exception as error:  # noqa: BLE001 - whatever it is, the next publish has to work.
             if isinstance(error, RedisTimeoutError):
-                publish.finish(error)
+                for publish in sending:
+                    publish.finish(error)
             self._give_up(connection, error)
             return
-        publish.sent_at = asyncio.get_running_loop().time()
+        now = asyncio.get_running_loop().time()
+        for publish in sending:
+            publish.sent_at = now
         if self._silence_check is None:
             self._check_silence()
+
+    def _take_from_queue(self, connection: Connection) -> tuple[list[_Publish], list[bytes]]:
+        """Move the first publishes to the unanswered ones, and return them and their bytes."""
+        sending: list[_Publish] = []
+        packed: list[bytes] = []
+        size = 0
+        while (
+            self._queue
+            and size < WRITE_BYTES
+            and self._unanswered_messages < MAX_UNANSWERED_MESSAGES
+        ):
+            publish = self._queue.popleft()
+            if publish.result.done():
+                continue
+            try:
+                parts = [
+                    part
+                    for message in publish.messages
+                    for part in connection.pack_command("PUBLISH", publish.channel, message)
+                ]
+            except Exception as error:  # noqa: BLE001 - goes to the caller, whose text is invalid.
+                publish.finish(error)
+                continue
+            packed += parts
+            size += sum(map(len, parts))
+            sending.append(publish)
+            self._unanswered.append(publish)
+            self._unanswered_messages += publish.unanswered
+        return sending, packed
 
     def _check_silence(self) -> None:
         """Give up a connection on which Redis answers nothing for the whole time limit.

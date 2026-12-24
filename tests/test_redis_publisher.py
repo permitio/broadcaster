@@ -161,6 +161,24 @@ async def test_a_silent_redis_fails_the_waiting_publishes_together(
         assert server.received[-1] == ["after"]
 
 
+async def test_a_publish_that_waits_too_long_for_its_turn_leaves_the_others_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with slow_redis() as server, Broadcast(server.url) as broadcast:
+        server.may_read.clear()
+        large = asyncio.create_task(broadcast.publish("chatroom", "0" + "x" * LARGE))
+        await asyncio.sleep(0.1)
+        monkeypatch.setattr(redis_backend, "PUBLISH_TOTAL_SECONDS", 0.2)
+        waiting = asyncio.create_task(broadcast.publish("chatroom", "1"))
+        with pytest.raises(RedisTimeoutError):
+            await within(waiting, 1)
+        monkeypatch.setattr(redis_backend, "PUBLISH_TOTAL_SECONDS", 5)
+        server.may_read.set()
+        await within(large)
+        await within(broadcast.publish("chatroom", "2"))
+        assert [[text[0] for text in published] for published in server.received] == [["0", "2"]]
+
+
 async def test_a_publish_that_is_cancelled_before_its_turn_is_not_sent() -> None:
     async with slow_redis() as server, Broadcast(server.url) as broadcast:
         server.may_read.clear()
