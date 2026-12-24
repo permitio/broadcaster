@@ -14,7 +14,10 @@ See the [upgrade guide](MIGRATION.md) for what to check before you upgrade.
   cancelled. `disconnect()` ends a `subscribe()` in progress.
 - Raise `BroadcastDisconnected` from `subscribe()` and `publish()` before `connect()`. Do
   nothing in `connect()` when connected and in `disconnect()` when not connected.
-- Raise a `ValueError` with a clear message for an invalid broadcast URL.
+- Raise `BroadcastDisconnected` from a `publish()` that fails because the connection is gone,
+  with the driver's error as its cause.
+- Raise a `ValueError` with a clear message for an invalid broadcast URL and for Kafka TLS files
+  that cannot be used. Name the extra to install when a driver is missing.
 - Redis: replace `asyncio-redis` with `redis`. End subscribers when their connection is lost
   or the server goes silent, publish on a connection of its own, and accept a username, a
   database number and TLS options in the URL. Raise from `connect()` when Redis cannot be

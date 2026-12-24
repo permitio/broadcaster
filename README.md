@@ -180,12 +180,14 @@ The Kafka and Pulsar clients reconnect by themselves, and subscribers wait until
 Redis and PostgreSQL subscriptions end when their connection is lost. Whenever a `Broadcast`
 stops receiving events, every subscriber gets its queued events first and then ends.
 
-- The broker connection closed. `async for` finishes and `get()` raises `Unsubscribed`.
+- The broker connection closed. `async for` finishes and `get()` raises `Unsubscribed`. A
+  warning is logged.
 - The backend failed. Both raise `BroadcastDisconnected` with the backend's error as its
   `__cause__`. The error is logged once, by its type.
 
 From then on `subscribe()` raises `BroadcastDisconnected`, and so does `publish()` if the
-`Broadcast` had subscribers. One that only publishes goes on for as long as its backend can.
+`Broadcast` had subscribers. One that only publishes goes on for as long as its backend can,
+and then raises it too.
 Call `connect()` again or make a new `Broadcast`, subscribe again and refresh application
 state from its source of truth. Broadcaster does not replay events missed during the gap.
 
