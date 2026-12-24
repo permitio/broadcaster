@@ -106,6 +106,13 @@ def test_apply_tcp_keepalive_never_raises_on_a_closed_socket() -> None:
     assert apply_tcp_keepalive(sock, idle=5, interval=2, count=3) is False
 
 
+def test_apply_tcp_keepalive_leaves_a_unix_socket_alone(caplog: pytest.LogCaptureFixture) -> None:
+    client, peer = socket.socketpair()
+    with client, peer:
+        assert apply_tcp_keepalive(client, idle=5, interval=2, count=3) is False
+    assert not caplog.records
+
+
 # --- end to end against the test Postgres -------------------------------------
 
 

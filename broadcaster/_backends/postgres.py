@@ -80,13 +80,15 @@ def apply_tcp_keepalive(sock: socket.socket, idle: int, interval: int, count: in
 
     A timing of 0 or less leaves the kernel default. A platform without the timers
     still gets SO_KEEPALIVE. Returns True if SO_KEEPALIVE was set. Never raises: a
-    socket that refuses an option (e.g. a Unix socket) is left as is and the failure
-    is logged.
+    socket that refuses an option is left as is and the failure is logged. A Unix
+    socket has no peer that can go silent, so nothing is set on it.
 
     The kernel sends no keepalive probes while sent data is unacknowledged; it
     retransmits instead, for about 15 minutes on Linux. TCP_USER_TIMEOUT (Linux)
     bounds that to the time keepalive takes.
     """
+    if sock.family not in (socket.AF_INET, socket.AF_INET6):
+        return False
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
     except (OSError, AttributeError) as exc:
