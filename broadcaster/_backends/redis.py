@@ -334,6 +334,10 @@ class _Subscriber:
             timeout = PING_TIMEOUT_SECONDS if pinged else PING_INTERVAL_SECONDS
             try:
                 reply = await connection.read_response(disable_decoding=True, timeout=timeout)
+                if reply is None:
+                    # The time also runs out when other code blocks the event loop. Take what
+                    # arrived meanwhile.
+                    reply = await connection.read_response(disable_decoding=True, timeout=0)
             except ResponseError as refusal:
                 answered = self._unanswered.popleft()
                 if answered is not None and not answered.done():

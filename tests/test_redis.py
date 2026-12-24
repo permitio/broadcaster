@@ -3,6 +3,7 @@
 import asyncio
 import errno
 import socket
+import time
 from collections.abc import Iterator
 from typing import Any
 
@@ -430,6 +431,22 @@ async def test_a_refused_subscribe_leaves_the_rest_working(server: RedisServer) 
         await broadcast.publish("chatroom", "hello")
         assert await receive(subscriber, 1) == ["hello"]
         await subscribing.__aexit__(None, None, None)
+
+
+async def test_blocked_event_loop_does_not_end_the_subscriber(
+    server: RedisServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(redis_backend, "PING_INTERVAL_SECONDS", 0.05)
+    monkeypatch.setattr(redis_backend, "PING_TIMEOUT_SECONDS", 0.05)
+    async with (
+        Broadcast(server.url) as broadcast,
+        broadcast.subscribe("chatroom") as subscriber,
+    ):
+        for _ in range(20):
+            time.sleep(0.1)  # noqa: ASYNC251 - as a busy application does.
+            await asyncio.sleep(0)
+        await broadcast.publish("chatroom", "still here")
+        assert await receive(subscriber, 1) == ["still here"]
 
 
 async def test_next_published_waits_for_the_first_subscribe(server: RedisServer) -> None:
