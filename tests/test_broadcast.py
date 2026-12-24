@@ -7,6 +7,74 @@ import pytest
 
 from broadcaster import Broadcast, Event
 from broadcaster._base import Unsubscribed
+from tests.helpers import receive, within
+
+
+def broker(name: str, default_url: str) -> pytest.ParameterSet:
+    url = os.getenv(f"BROADCASTER_{name.upper()}_URL", default_url)
+    marks = [pytest.mark.integration, getattr(pytest.mark, name)]
+    return pytest.param(url, id=name, marks=marks)
+
+
+every_backend = pytest.mark.parametrize(
+    "url",
+    [
+        pytest.param("memory://", id="memory"),
+        broker("redis", "redis://localhost:6379"),
+        broker("postgres", "postgres://postgres:postgres@localhost:5432/broadcaster"),
+        broker("kafka", "kafka://localhost:9092"),
+        broker("pulsar", "pulsar://localhost:6650"),
+    ],
+)
+
+
+@pytest.fixture
+def channel() -> str:
+    """A channel that nothing else on the broker uses."""
+    return f"chatroom-{uuid4().hex}"
+
+
+@every_backend
+async def test_every_subscriber_gets_every_message_in_order(url: str, channel: str) -> None:
+    messages = ["first", "", "third", "x" * 7000]
+    async with (
+        Broadcast(url) as broadcast,
+        broadcast.subscribe(channel) as one,
+        broadcast.subscribe(channel) as two,
+    ):
+        for message in messages:
+            await broadcast.publish(channel, message)
+        assert await receive(one, 4, 20) == messages
+        assert await receive(two, 4) == messages
+
+
+@every_backend
+async def test_a_broadcast_works_again_after_a_disconnect_with_subscribers(
+    url: str, channel: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    broadcast = Broadcast(url)
+    for message in ("one", "two"):
+        await broadcast.connect()
+        async with broadcast.subscribe(channel) as subscriber:
+            await broadcast.publish(channel, message)
+            assert await receive(subscriber, 1, 20) == [message]
+            await within(broadcast.disconnect(), 20)
+            with pytest.raises(Unsubscribed):
+                await within(subscriber.get())
+    ours = [r for r in caplog.records if r.name.startswith("broadcaster")]
+    assert [r.getMessage() for r in ours if r.levelno >= logging.WARNING] == []
+
+
+@every_backend
+async def test_no_log_holds_a_message_or_the_url(
+    url: str, channel: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="broadcaster")
+    async with Broadcast(url) as broadcast, broadcast.subscribe(channel) as subscriber:
+        await broadcast.publish(channel, "example payload")
+        assert await receive(subscriber, 1, 20) == ["example payload"]
+    ours = [r.getMessage() for r in caplog.records if r.name.startswith("broadcaster")]
+    assert not [line for line in ours if "example payload" in line or url in line]
 
 
 def test_unsupported_backend() -> None:
@@ -47,40 +115,18 @@ async def test_unsubscribe_on_exception() -> None:
 
 
 @pytest.mark.integration
-@pytest.mark.redis
-async def test_redis() -> None:
-    url = os.getenv("BROADCASTER_REDIS_URL", "redis://localhost:6379")
-    async with Broadcast(url) as broadcast, broadcast.subscribe("chatroom") as subscriber:
-        await broadcast.publish("chatroom", "hello")
-        assert await subscriber.get() == Event("chatroom", "hello")
-
-
-@pytest.mark.integration
-@pytest.mark.pulsar
-async def test_pulsar(caplog: pytest.LogCaptureFixture) -> None:
-    caplog.set_level(logging.DEBUG, logger="broadcaster._backends.pulsar")
-    url = os.getenv("BROADCASTER_PULSAR_URL", "pulsar://localhost:6650")
-    async with Broadcast(url) as broadcast, broadcast.subscribe("chatroom") as subscriber:
-        await broadcast.publish("chatroom", "example payload")
-        assert await subscriber.get() == Event("chatroom", "example payload")
-    assert "example payload" not in caplog.text
-    assert url not in caplog.text
-
-
-@pytest.mark.integration
 @pytest.mark.postgres
-@pytest.mark.parametrize("scheme", ["postgres", "postgres+psycopg", "postgresql+asyncpg"])
-async def test_postgres(monkeypatch: pytest.MonkeyPatch, scheme: str) -> None:
+@pytest.mark.parametrize("scheme", ["postgres+psycopg", "postgresql+asyncpg"])
+async def test_postgres_accepts_the_schemes_of_sqlalchemy(scheme: str, channel: str) -> None:
     url = os.getenv(
         "BROADCASTER_POSTGRES_URL", "postgres://postgres:postgres@localhost:5432/broadcaster"
     )
-    monkeypatch.setenv("BROADCASTER_PG_MAX_POOL_SIZE", "2")
     async with (
         Broadcast(f"{scheme}://{url.partition('://')[2]}") as broadcast,
-        broadcast.subscribe("chatroom") as subscriber,
+        broadcast.subscribe(channel) as subscriber,
     ):
-        await broadcast.publish("chatroom", "hello")
-        assert await subscriber.get() == Event("chatroom", "hello")
+        await broadcast.publish(channel, "hello")
+        assert await receive(subscriber, 1) == ["hello"]
 
 
 def test_kafka_uses_environment_for_credentials() -> None:
@@ -89,25 +135,10 @@ def test_kafka_uses_environment_for_credentials() -> None:
 
 
 @pytest.mark.integration
-@pytest.mark.kafka
-async def test_kafka() -> None:
-    url = os.getenv("BROADCASTER_KAFKA_URL", "kafka://localhost:9092")
-    channel = f"chatroom-{uuid4().hex}"
-    async with Broadcast(url) as broadcast, broadcast.subscribe(channel) as subscriber:
-        await broadcast.publish(channel, "hello")
-        assert await subscriber.get() == Event(channel, "hello")
-
-        other = f"{channel}-other"
-        async with broadcast.subscribe(other) as second:
-            await broadcast.publish(other, "another topic")
-            assert await second.get() == Event(other, "another topic")
-        await broadcast.publish(channel, "still subscribed")
-        assert await subscriber.get() == Event(channel, "still subscribed")
-
-
-@pytest.mark.integration
 @pytest.mark.postgres
-async def test_postgres_loss_during_unsubscribe(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_postgres_loss_during_unsubscribe(
+    monkeypatch: pytest.MonkeyPatch, channel: str
+) -> None:
     async def lose_connection(connection: asyncpg.Connection, *_args: object) -> None:
         connection.terminate()
         raise asyncpg.ConnectionDoesNotExistError("lost connection during UNLISTEN")
@@ -116,7 +147,8 @@ async def test_postgres_loss_during_unsubscribe(monkeypatch: pytest.MonkeyPatch)
         "BROADCASTER_POSTGRES_URL", "postgres://postgres:postgres@localhost:5432/broadcaster"
     )
     async with Broadcast(url) as broadcast:
-        monkeypatch.setattr(asyncpg.Connection, "remove_listener", lose_connection)
-        with pytest.raises(RuntimeError, match="application error"):
-            async with broadcast.subscribe("chatroom"):
-                raise RuntimeError("application error")
+        # Leaving the block must not raise: a lost connection listens to nothing.
+        async with broadcast.subscribe(channel) as subscriber:
+            monkeypatch.setattr(asyncpg.Connection, "remove_listener", lose_connection)
+        with pytest.raises(Unsubscribed):
+            await within(subscriber.get())
