@@ -151,3 +151,21 @@ async def test_producer_is_stopped_when_the_consumer_does_not_start(
     with pytest.raises(OSError, match="the consumer cannot connect"):
         await within(Broadcast(KAFKA_URL).connect())
     assert len(stopped) == 1
+
+
+async def test_a_failed_cleanup_does_not_hide_why_connect_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def refuse(_consumer: AIOKafkaConsumer) -> None:
+        raise OSError("the consumer cannot connect")
+
+    stop = AIOKafkaProducer.stop
+
+    async def stop_and_fail(producer: AIOKafkaProducer) -> None:
+        await stop(producer)
+        raise RuntimeError("the producer cannot stop")
+
+    monkeypatch.setattr(AIOKafkaConsumer, "start", refuse)
+    monkeypatch.setattr(AIOKafkaProducer, "stop", stop_and_fail)
+    with pytest.raises(OSError, match="the consumer cannot connect"):
+        await within(Broadcast(KAFKA_URL).connect())

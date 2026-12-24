@@ -74,12 +74,8 @@ class KafkaBackend(BroadcastBackend):
             sasl_plain_password=self._sasl_plain_password,
         )
         self._clients = [self._producer, self._consumer]
-        try:
-            await self._producer.start()
-            await self._consumer.start()
-        except BaseException:
-            await self.disconnect()
-            raise
+        await self._producer.start()
+        await self._consumer.start()
 
     @override
     async def disconnect(self) -> None:
