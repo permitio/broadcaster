@@ -52,7 +52,8 @@ updates:
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: weekly, day: monday }
-    cooldown: { default-days: 7 }
+    # Our own actions need no waiting time.
+    cooldown: { default-days: 7, exclude: ['permitio/actions*'] }
     open-pull-requests-limit: 5
     commit-message: { prefix: deps }
     groups:

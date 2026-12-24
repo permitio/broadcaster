@@ -65,14 +65,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Set up Node.js
-        if: ${{ always() }}
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version-file: package.json
-          package-manager-cache: false
       - name: Download the pip-audit report
-        id: python
+        id: download-python
         if: ${{ always() }}
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -80,7 +74,7 @@ jobs:
           name: python-audit
           path: ${{ runner.temp }}/python
       - name: Download the Trivy report
-        id: trivy
+        id: download-trivy
         if: ${{ always() }}
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -88,7 +82,7 @@ jobs:
           name: trivy-audit
           path: ${{ runner.temp }}/trivy
       - name: Download the dependency report
-        id: download
+        id: download-audit
         if: ${{ always() }}
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -104,86 +98,88 @@ jobs:
       - name: Post the results to Slack
         id: post
         if: ${{ always() }}
-        env:
-          PYTHON_FILE: ${{ runner.temp }}/python/python.json
-          PYTHON_DOWNLOAD: ${{ steps.python.outcome }}
-          PYTHON_RESULT: ${{ needs.checks.outputs.python || needs.checks.result }}
-          TRIVY_FILE: ${{ runner.temp }}/trivy/trivy.json
-          TRIVY_DOWNLOAD: ${{ steps.trivy.outcome }}
-          TRIVY_RESULT: ${{ needs.checks.outputs.trivy || needs.checks.result }}
-          AUDIT_FILE: ${{ runner.temp }}/audit/audit.json
-          AUDIT_DOWNLOAD: ${{ steps.download.outcome }}
-          AUDIT_RESULT: ${{ needs.checks.outputs.audit || needs.checks.result }}
-          GITLEAKS_RESULT: ${{ needs.gitleaks.result }}
-          GITLEAKS_FINDINGS: ${{ needs.gitleaks.outputs.findings }}
-          DEPENDABOT_OPEN: ${{ steps.queue.outputs.open }}
-          DEPENDABOT_OLDEST_DAYS: ${{ steps.queue.outputs.oldest_days }}
-          PERMITIO_SECURITY_ALERTS_SLACK_WEBHOOK_URL: >-
-            ${{ secrets.PERMITIO_SECURITY_ALERTS_SLACK_WEBHOOK_URL }}
-        run: node .github/scripts/security-slack.ts
-      - name: Post that the run failed
-        if: ${{ always() && steps.post.outcome != 'success' }}
-        shell: bash
+        uses: permitio/actions/slack-notify@6b18f2be28883bd66ee2efdf44cdf98fa789cc4d # v1.0.0
+        with:
+          webhook-url: ${{ secrets.PERMITIO_SECURITY_ALERTS_SLACK_WEBHOOK_URL }}
+          if-no-webhook: warn
+          message: security-scan
+          needs: ${{ toJSON(needs) }}
+          steps: ${{ toJSON(steps) }}
+          config: |
+            {
+              "title": "Weekly security scan",
+              "parts": [
+                {
+                  "type": "report",
+                  "title": "pip-audit",
+                  "step": ["needs.checks.outputs.python", "download-python"],
+                  "format": "pip-audit",
+                  "file": "{env.RUNNER_TEMP}/python/python.json"
+                },
+                {
+                  "type": "report",
+                  "title": "pnpm audit",
+                  "step": ["needs.checks.outputs.audit", "download-audit"],
+                  "format": "pnpm-audit",
+                  "file": "{env.RUNNER_TEMP}/audit/audit.json"
+                },
+                {
+                  "type": "report",
+                  "title": "Trivy (locks and published ranges)",
+                  "step": ["needs.checks.outputs.trivy", "download-trivy"],
+                  "format": "trivy",
+                  "file": "{env.RUNNER_TEMP}/trivy/trivy.json",
+                  "targets": {
+                    "uv.lock": "uv",
+                    "lowest-direct/requirements.txt": "pip",
+                    "highest/requirements.txt": "pip",
+                    "pnpm-lock.yaml": "pnpm"
+                  },
+                  "packages": {
+                    "uv": ["aiokafka", "asyncpg", "pulsar-client", "redis", "pytest"],
+                    "pip": ["aiokafka", "asyncpg", "pulsar-client", "redis"],
+                    "pnpm": ["typescript"]
+                  }
+                },
+                {
+                  "type": "gitleaks",
+                  "title": "Gitleaks (full history)",
+                  "job": "gitleaks",
+                  "count": "{needs.gitleaks.outputs.findings}",
+                  "when-found": "They are in [code scanning]({run.repository-url}/security/code-scanning)."
+                },
+                {
+                  "type": "dependabot-queue",
+                  "title": "Dependabot queue",
+                  "step": "queue",
+                  "open": "{steps.queue.outputs.open}",
+                  "oldest-days": "{steps.queue.outputs.oldest_days}"
+                }
+              ]
+            }
+      # GitHub counts this repository as a fork, and in a fork the action never fails for a
+      # missing webhook. This step does, and only here: other forks have no webhook.
+      - name: Fail without a webhook
+        if: >-
+          ${{ always() && steps.post.outputs.outcome == 'not-configured' &&
+          github.repository == 'permitio/broadcaster' }}
+        run: |
+          echo '::error::PERMITIO_SECURITY_ALERTS_SLACK_WEBHOOK_URL is not set.'
+          exit 1
+      # The action sets its output `outcome` whenever it starts, and posts itself that it could not
+      # build a message. Without the output it did not start, so this step posts that. If GitHub
+      # cannot download the action, no step runs and only the failed run shows it. The script is
+      # the same in every workflow. Nothing escapes TEXT, so it holds no branch or tag.
+      - name: Post that the message was not posted
+        if: ${{ always() && steps.post.outputs.outcome == '' }}
         env:
           WEBHOOK: ${{ secrets.PERMITIO_SECURITY_ALERTS_SLACK_WEBHOOK_URL }}
-          SECRET_NAME: PERMITIO_SECURITY_ALERTS_SLACK_WEBHOOK_URL
-          TITLE: ':rotating_light: Weekly scan failed for permitio/broadcaster'
-          DETAIL: >-
-            The weekly security scan of ${{ github.repository }} (${{ github.ref_name }})
+          TEXT: >-
+            :rotating_light: Security alert: the weekly security scan of ${{ github.repository }}
             could not post its results, so nothing is known about this week's scan.
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          set -euo pipefail
-          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          webhook=""
-          read -r webhook <<<"${WEBHOOK}" || true
-          not_set="${SECRET_NAME} is not set, so Slack was not told that this run failed."
-          if [[ -z ${webhook} ]]; then
-            if [[ ${GITHUB_REPOSITORY} == "permitio/broadcaster" &&
-                  ${GITHUB_EVENT_NAME} != pull_request* ]]; then
-              echo "::error title=Slack not configured::${not_set}"
-              exit 1
-            fi
-            echo "::notice title=Slack not configured::${not_set}"
-            exit 0
-          fi
-          if [[ ! ${webhook} =~ ^https://hooks\.slack\.com/services/[A-Za-z0-9_/-]+$ ]]; then
-            echo "::error title=Slack post failed::Invalid Slack URL in ${SECRET_NAME}."
-            exit 1
-          fi
-          payload="${RUNNER_TEMP}/slack-run-failed.json"
-          detail=${DETAIL}
-          # DETAIL can hold a tag or a branch name. As escapeMrkdwn in slack.ts does, it is
-          # kept on one line, and can neither ping, link nor format itself. It is cut after
-          # escaping, to 1400 characters, so it fits in Slack's 3000 even when each
-          # character is an emoji, which counts as two.
-          jq -n --arg title "${TITLE}" --arg detail "${detail}" --arg run "${run_url}" '
-            def inert:
-              gsub("[\t\n\r\u000b\u000c\u0085\u2028\u2029]+"; " ")
-              | gsub("[[:cntrl:]]|\\p{Cf}"; "")
-              | gsub("&"; "&amp;") | gsub("<"; "&lt;") | gsub(">"; "&gt;")
-              | gsub("@(?<m>channel|here|everyone)"; "@" + ([8203] | implode) + .m; "i")
-              | gsub("`"; [8217] | implode) | gsub("\\*"; [8727] | implode)
-              | gsub("_"; [65343] | implode) | gsub("~"; [65374] | implode);
-            def fit:
-              if length > 1400 then (.[:1399] | sub("&[a-z]*$"; "")) + ([8230] | implode)
-              else . end;
-            {
-              text: $title,
-              blocks: [
-                {type: "header", text: {type: "plain_text", text: $title, emoji: true}},
-                {type: "section", text: {type: "mrkdwn", text: ($detail | inert | fit)}},
-                {type: "context", elements: [{type: "mrkdwn", text: "<\($run)|View the run>"}]}
-              ],
-              unfurl_links: false,
-              unfurl_media: false
-            }' >"${payload}"
-          # The webhook reaches curl in a config it reads from a pipe, not on its command
-          # line, which every process on the runner can read. The check above leaves it no
-          # quote or backslash, which the config would read as its own syntax.
-          if ! curl --silent --show-error --fail --proto '=https' --max-time 10 --retry 2 \
-            --header 'Content-Type: application/json' --data-binary "@${payload}" \
-            --config <(printf 'url = "%s"\n' "${webhook}") >/dev/null; then
-            echo "::error title=Slack post failed::Check ${SECRET_NAME} and webhook access."
-            exit 1
-          fi
-          echo "Posted that the run failed to Slack."
+          jq -n --arg text "$TEXT <$RUN|View the run>" '{text: $text}' |
+            curl --fail --silent --show-error --proto '=https' --max-time 10 --retry 2 \
+              --header 'Content-Type: application/json' --data-binary @- \
+              --config <(printf 'url = "%s"\n' "$WEBHOOK") >/dev/null
