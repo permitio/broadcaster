@@ -420,6 +420,18 @@ async def test_disconnect_after_a_cancelled_connect(server: RedisServer) -> None
         server.unpause()
 
 
+async def test_a_refused_subscribe_leaves_the_rest_working(server: RedisServer) -> None:
+    async with Broadcast(server.url) as broadcast, broadcast.subscribe("first"):
+        with pytest.raises(UnicodeEncodeError):
+            async with broadcast.subscribe("\ud800"):
+                pass
+        subscribing = broadcast.subscribe("chatroom")
+        subscriber = await within(subscribing.__aenter__())
+        await broadcast.publish("chatroom", "hello")
+        assert await receive(subscriber, 1) == ["hello"]
+        await subscribing.__aexit__(None, None, None)
+
+
 async def test_next_published_waits_for_the_first_subscribe(server: RedisServer) -> None:
     backend = redis_backend.RedisBackend(server.url)
     await backend.connect()

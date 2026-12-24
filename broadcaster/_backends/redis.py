@@ -303,8 +303,10 @@ class _Subscriber:
         # Sending on a closed redis-py connection would open it again, without subscriptions.
         if not connection.is_connected:
             raise RedisConnectionError("The Redis subscriber connection is lost")
+        # First, because a command that cannot be encoded gets no answer.
+        packed = connection.pack_command(*command)
         self._unanswered.append(answered)
-        await connection.send_command(*command)
+        await connection.send_packed_command(packed)
 
     async def _read(self, connection: Connection) -> None:
         try:
