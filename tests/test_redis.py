@@ -1,6 +1,7 @@
 """The Redis backend against a real Redis whose connections get lost."""
 
 import asyncio
+import contextlib
 import errno
 import logging
 import socket
@@ -575,8 +576,10 @@ async def test_message_that_takes_longer_than_the_ping_timeout(
                 await asyncio.sleep(len(data) / len(message))
 
         async def forward() -> None:
-            while data := await reader.read(5_000):
-                redis_writer.write(data)
+            # The subscriber may leave with something unread, which resets the connection.
+            with contextlib.suppress(ConnectionError):
+                while data := await reader.read(5_000):
+                    redis_writer.write(data)
             redis_writer.close()
 
         await asyncio.gather(forward(), send_slowly())
