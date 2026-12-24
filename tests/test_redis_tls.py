@@ -1,5 +1,6 @@
 """Redis connections with TLS, an ACL user and a database, against real servers."""
 
+import asyncio
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
@@ -155,6 +156,10 @@ async def test_tls_disconnect_does_not_wait_for_a_silent_redis(
         await within(broadcast.disconnect(), 2)
     finally:
         tls_server.unpause()
+    # The sockets close once Redis answers the goodbye, which needs the event loop.
+    while tls_server.client_count("normal") + tls_server.client_count("pubsub"):  # noqa: ASYNC110 - Redis sends no event for it.
+        await asyncio.sleep(0.05)
+    await asyncio.sleep(0.05)
 
 
 async def test_acl_user_and_database(tls_server: RedisServer, certificates: Certificates) -> None:

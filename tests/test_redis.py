@@ -228,13 +228,24 @@ async def test_disconnect_ends_every_publish_and_opens_nothing_again(server: Red
     assert [type(result) for result in results] == [BroadcastDisconnected] * 3
 
 
-async def test_disconnect_lets_a_publish_in_progress_finish(server: RedisServer) -> None:
+async def test_disconnect_lets_a_publish_in_progress_finish(
+    server: RedisServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(redis_backend, "CLOSE_TIMEOUT_SECONDS", 5)
     async with Broadcast(server.url) as listening, listening.subscribe("chatroom") as subscriber:
         broadcast = Broadcast(server.url)
         await broadcast.connect()
-        publishing = [asyncio.create_task(broadcast.publish("chatroom", str(n))) for n in range(3)]
-        await asyncio.sleep(0)
-        await within(broadcast.disconnect())
+        server.pause()
+        try:
+            publishing = [
+                asyncio.create_task(broadcast.publish("chatroom", str(n))) for n in range(3)
+            ]
+            await asyncio.sleep(0.1)
+            disconnecting = asyncio.create_task(broadcast.disconnect())
+            await asyncio.sleep(0.1)
+        finally:
+            server.unpause()
+        await within(disconnecting)
         results = await within(asyncio.gather(*publishing, return_exceptions=True))
         assert [type(result) for result in results] == [type(None)] + [BroadcastDisconnected] * 2
         assert await receive(subscriber, 1) == ["0"]
