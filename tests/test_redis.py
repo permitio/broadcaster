@@ -450,6 +450,51 @@ async def test_blocked_event_loop_does_not_end_the_subscriber(
         assert await receive(subscriber, 1) == ["still here"]
 
 
+@pytest.mark.parametrize("stalls", [False, True])
+async def test_message_that_takes_longer_than_the_ping_timeout(
+    server: RedisServer, monkeypatch: pytest.MonkeyPatch, *, stalls: bool
+) -> None:
+    monkeypatch.setattr(redis_backend, "PING_INTERVAL_SECONDS", 0.2)
+    monkeypatch.setattr(redis_backend, "PING_TIMEOUT_SECONDS", 0.2)
+    message = "x" * 100_000
+    stalled = asyncio.Event()
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        redis_reader, redis_writer = await asyncio.open_connection("localhost", server.port)
+
+        async def send_slowly() -> None:
+            sent = 0
+            while data := await redis_reader.read(5_000):
+                writer.write(data)
+                sent += len(data)
+                if stalls and sent > len(message) / 2:
+                    await stalled.wait()
+                # The 100 kB take about a second.
+                await asyncio.sleep(len(data) / len(message))
+
+        async def forward() -> None:
+            while data := await reader.read(5_000):
+                redis_writer.write(data)
+            redis_writer.close()
+
+        await asyncio.gather(forward(), send_slowly())
+        writer.close()
+
+    async with await asyncio.start_server(handle, "127.0.0.1", 0) as proxy:
+        port = proxy.sockets[0].getsockname()[1]
+        async with (
+            Broadcast(server.url) as sender,
+            Broadcast(f"redis://127.0.0.1:{port}") as broadcast,
+            broadcast.subscribe("chatroom") as subscriber,
+        ):
+            await sender.publish("chatroom", message)
+            if stalls:
+                await _assert_ends(subscriber)
+            else:
+                assert await receive(subscriber, 1) == [message]
+        stalled.set()
+
+
 async def test_next_published_waits_for_the_first_subscribe(server: RedisServer) -> None:
     backend = redis_backend.RedisBackend(server.url)
     await backend.connect()

@@ -3,9 +3,9 @@ import contextlib
 import logging
 import re
 from collections import deque
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Iterable
 from importlib import metadata
-from typing import Any
+from typing import Any, SupportsIndex
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 from redis import DriverInfo
@@ -360,15 +360,12 @@ class _Subscriber:
         self._unanswered.clear()
 
     async def _receive(self, connection: Connection) -> None:
+        anything_arrived = _watch_arrivals(connection)
         pinged = False
         while True:
             timeout = PING_TIMEOUT_SECONDS if pinged else PING_INTERVAL_SECONDS
             try:
                 reply = await connection.read_response(disable_decoding=True, timeout=timeout)
-                if reply is None:
-                    # The time also runs out when other code blocks the event loop. Take what
-                    # arrived meanwhile.
-                    reply = await connection.read_response(disable_decoding=True, timeout=0)
             except ResponseError as refusal:
                 answered = self._unanswered.popleft()
                 if answered is not None and not answered.done():
@@ -378,11 +375,12 @@ class _Subscriber:
             if reply is not None:
                 self._handle(reply)
                 pinged = False
-            elif pinged:
-                raise RedisTimeoutError(f"Redis did not answer PING within {timeout:g} s")
-            else:
+            elif not pinged:
+                anything_arrived()
                 await self._send(connection, None, "PING")
                 pinged = True
+            elif not anything_arrived():
+                raise RedisTimeoutError(f"Redis did not answer PING within {timeout:g} s")
 
     def _handle(self, reply: list[bytes] | bytes) -> None:
         kind, *details = reply if isinstance(reply, list) else [reply]
@@ -401,6 +399,33 @@ class _Subscriber:
         answered = self._unanswered.popleft()
         if answered is not None and not answered.done():
             answered.set_result(None)
+
+
+def _watch_arrivals(connection: Connection) -> Callable[[], bool]:
+    """Return a function that tells whether any bytes arrived since it was last called.
+
+    The answer to a PING comes after the messages before it, and one of them can take long on
+    a slow link. Its time also runs out when other code blocks the event loop. redis-py only
+    tells of complete replies.
+    """
+    stream = connection._reader  # noqa: SLF001 - redis-py has no public way to the stream.
+    if stream is None:
+        raise RedisConnectionError("The Redis subscriber connection is lost")
+    feed_data = stream.feed_data
+    arrived = False
+
+    def watched_feed_data(data: Iterable[SupportsIndex]) -> None:
+        nonlocal arrived
+        arrived = True
+        feed_data(data)
+
+    def anything_arrived() -> bool:
+        nonlocal arrived
+        answer, arrived = arrived, False
+        return answer
+
+    stream.feed_data = watched_feed_data
+    return anything_arrived
 
 
 async def _open(connection: Connection) -> None:
