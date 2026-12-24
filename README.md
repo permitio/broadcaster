@@ -99,10 +99,10 @@ postgres://localhost/broadcaster?keepalives_idle=60&keepalives_interval=15&keepa
 Separate bootstrap servers with commas, as in `kafka://broker1:9092,broker2:9092`.
 Set the following environment variables before constructing `Broadcast`.
 
-- `KAFKA_SECURITY_PROTOCOL` defaults to `PLAINTEXT`. Choose `SSL` for TLS or `SASL_SSL`
-  for SASL over TLS.
-- `KAFKA_SASL_MECHANISM` defaults to `PLAIN`. Supply `KAFKA_PLAIN_USERNAME` and
-  `KAFKA_PLAIN_PASSWORD` for password authentication.
+- `KAFKA_SECURITY_PROTOCOL` defaults to `PLAINTEXT`. Choose `SSL` for TLS, `SASL_SSL`
+  for SASL over TLS or `SASL_PLAINTEXT` for SASL without TLS.
+- `KAFKA_SASL_MECHANISM` defaults to `PLAIN`. `SCRAM-SHA-256` and `SCRAM-SHA-512` work too.
+  Supply `KAFKA_PLAIN_USERNAME` and `KAFKA_PLAIN_PASSWORD` for password authentication.
 - `KAFKA_SSL_CAFILE` and `KAFKA_SSL_CAPATH` configure the trusted certificate authorities.
 - `KAFKA_SSL_CERTFILE`, `KAFKA_SSL_KEYFILE` and `KAFKA_SSL_KEY_PASSWORD` configure a
   client certificate and key.
