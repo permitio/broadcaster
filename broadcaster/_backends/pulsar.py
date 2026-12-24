@@ -2,7 +2,7 @@ import asyncio
 import contextlib
 import logging
 import threading
-from collections.abc import Sequence
+from collections.abc import Coroutine, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from typing import Any, cast
@@ -181,18 +181,17 @@ class PulsarBackend(BroadcastBackend):
             await asyncio.wait({opening})
         except asyncio.CancelledError:
             # The thread goes on. Left open, its reader would go on receiving.
-            self._close_in_background(opening)
+            self._start_closing(_close_when_open(opening))
             raise
         self._receiver_tasks[channel] = asyncio.create_task(
             self._receiver(channel, opening.result())
         )
 
-    def _close_in_background(
-        self, opening: asyncio.Task[pulsar.Producer] | asyncio.Task[pulsar.Reader]
-    ) -> None:
-        closing = asyncio.create_task(_close_when_open(opening))
+    def _start_closing(self, close: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
+        closing = asyncio.create_task(close)
         self._closing.add(closing)
         closing.add_done_callback(self._closing.discard)
+        return closing
 
     @override
     async def unsubscribe(self, channel: str) -> None:
@@ -231,7 +230,7 @@ class PulsarBackend(BroadcastBackend):
             if self._producers.get(channel) is creating:
                 del self._producers[channel]
                 # A broker that did not answer the publish may not answer this for as long.
-                self._close_in_background(creating)
+                self._start_closing(_close_when_open(creating))
             raise
 
     @override
@@ -265,7 +264,8 @@ class PulsarBackend(BroadcastBackend):
         except Exception as exc:  # noqa: BLE001 - the driver's errors have no common base.
             await self._shared_queue.put(exc)
         finally:
-            # Ends the read_next() that a cancelled receiver leaves behind. Python would wait
-            # for its thread before it exits.
-            await _close(reader)
             thread.shutdown(wait=False)
+            # Ends the read_next() that a cancelled receiver leaves behind. Python would wait
+            # for its thread before it exits. The receiver can be cancelled here too, and
+            # disconnect() then waits for the closing.
+            await asyncio.shield(self._start_closing(_close(reader)))
