@@ -125,8 +125,8 @@ Both `postgres://` and `postgresql://` select this backend. SQLAlchemy URLs such
 `postgresql+psycopg://` work too, but the library always connects with asyncpg.
 
 Every `Broadcast` with the same URL in one event loop shares a connection pool. The pool opens
-2 connections and grows to at most 10. Set `BROADCASTER_PG_MAX_POOL_SIZE` to another positive integer to change that
-limit. With 1 the pool opens 1 connection.
+2 connections and grows to at most 10. Set `BROADCASTER_PG_MAX_POOL_SIZE` to another positive
+integer to change that limit. With 1 the pool opens 1 connection.
 
 An open `Broadcast` holds one connection, on which it listens and publishes, until
 `disconnect()`. When the limit is reached, `connect()` waits for another `Broadcast` to
