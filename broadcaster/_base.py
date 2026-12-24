@@ -289,6 +289,9 @@ class Broadcast:
         connection.queues[channel].discard(queue)
         if not connection.queues[channel]:
             del connection.queues[channel]
+        if connection.ended:
+            # What ended the connection is in the queue already, and stays its end.
+            return
         queue.put_nowait(None)
         await connection.run(self._update(connection, channel), outlives_caller=True)
 

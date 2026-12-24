@@ -174,6 +174,17 @@ async def test_an_ended_subscriber_stays_ended(
             await within(subscriber.get())
 
 
+async def test_a_subscriber_that_ended_with_an_error_keeps_it_after_its_block() -> None:
+    broadcast, backend = make_broadcast()
+    async with broadcast:
+        async with broadcast.subscribe("a") as subscriber:
+            await backend.feed.put(OSError())
+            await settle()
+        for _ in range(3):
+            with pytest.raises(BroadcastDisconnected):
+                await within(subscriber.get())
+
+
 @pytest.mark.parametrize("end", [None, OSError()])
 async def test_subscribe_and_publish_fail_once_the_listener_ended(end: Exception | None) -> None:
     broadcast, backend = make_broadcast()
