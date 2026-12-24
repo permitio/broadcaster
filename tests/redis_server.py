@@ -72,6 +72,10 @@ class RedisServer:
     def unpause(self) -> None:
         _docker("unpause", self.name)
 
+    def kill(self) -> None:
+        """End the server without a goodbye, also while it is paused."""
+        _docker("kill", self.name)
+
     def restart(self) -> None:
         _docker("restart", "--time", "1", self.name)
         self.wait_until_ready()

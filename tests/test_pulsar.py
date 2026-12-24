@@ -96,6 +96,22 @@ def client(monkeypatch: pytest.MonkeyPatch) -> FakeClient:
     return client
 
 
+async def test_a_cleanup_that_fails_is_logged_by_its_type_only(
+    client: FakeClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def fail() -> None:
+        raise RuntimeError(CONTENT)
+
+    broadcast = Broadcast("pulsar://localhost")
+    await broadcast.connect()
+    await broadcast.publish("chatroom", "hello")
+    monkeypatch.setattr(client.producers[0], "close", fail)
+    await within(broadcast.disconnect())
+    assert client.closed
+    assert "Pulsar cleanup failed (RuntimeError)" in caplog.text
+    assert CONTENT not in caplog.text
+
+
 async def test_a_receiver_that_fails_ends_every_subscriber(
     client: FakeClient, caplog: pytest.LogCaptureFixture
 ) -> None:

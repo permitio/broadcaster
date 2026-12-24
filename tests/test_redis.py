@@ -129,6 +129,23 @@ async def test_restart_ends_the_subscriber_and_publishing_recovers() -> None:
                 assert await receive(subscriber, 1) == ["after"]
 
 
+async def test_a_lost_connection_ends_a_subscribe_that_waits_for_its_answer() -> None:
+    async def subscribe() -> None:
+        async with broadcast.subscribe("waiting"):
+            pass
+
+    with run_redis() as server:
+        async with Broadcast(server.url) as broadcast, broadcast.subscribe("chatroom") as other:
+            server.pause()
+            subscribing = asyncio.create_task(subscribe())
+            await asyncio.sleep(0.2)
+            server.kill()
+            # Long before the time limit of a SUBSCRIBE.
+            with pytest.raises((BroadcastDisconnected, RedisConnectionError)):
+                await within(subscribing)
+            await _assert_ends(other)
+
+
 async def test_silent_redis_ends_the_subscriber(
     server: RedisServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:

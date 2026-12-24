@@ -106,6 +106,30 @@ def test_apply_tcp_keepalive_never_raises_on_a_closed_socket() -> None:
     assert apply_tcp_keepalive(sock, idle=5, interval=2, count=3) is False
 
 
+def test_apply_tcp_keepalive_logs_a_timing_that_the_kernel_refuses(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    unknown_option = {9999: 1}
+    monkeypatch.setattr(
+        "broadcaster._backends.postgres.tcp_keepalive_options", lambda *_: unknown_option
+    )
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        assert apply_tcp_keepalive(sock, idle=5, interval=2, count=3) is True
+        assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE) != 0
+    assert "could not set TCP keepalive option 9999=1" in caplog.text
+
+
+def test_apply_tcp_keepalive_leaves_a_timing_of_zero_to_the_kernel(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        before = sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL)
+        assert apply_tcp_keepalive(sock, idle=5, interval=0, count=3) is True
+        assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL) == before
+        assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT) == 3
+    assert not caplog.records
+
+
 def test_apply_tcp_keepalive_leaves_a_unix_socket_alone(caplog: pytest.LogCaptureFixture) -> None:
     client, peer = socket.socketpair()
     with client, peer:

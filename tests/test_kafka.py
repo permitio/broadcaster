@@ -9,7 +9,7 @@ from uuid import uuid4
 import pytest
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, TopicPartition
 from aiokafka.client import AIOKafkaClient
-from aiokafka.errors import KafkaError
+from aiokafka.errors import KafkaError, KafkaTimeoutError
 
 from broadcaster import Broadcast, BroadcastDisconnected
 from broadcaster._backends.kafka import KafkaBackend
@@ -157,6 +157,20 @@ async def test_disconnect_ends_a_subscribe_that_waits_for_its_topic(
     await within(broadcast.disconnect())
     with pytest.raises(BroadcastDisconnected):
         await within(subscribing)
+
+
+async def test_a_topic_that_is_not_assigned_in_time_is_named(
+    topics: tuple[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    one, two = topics
+    async with Broadcast(KAFKA_URL) as broadcast, broadcast.subscribe(one) as staying:
+        with monkeypatch.context() as slow:
+            slow.setattr("broadcaster._backends.kafka.SUBSCRIBE_TIMEOUT_SECONDS", 0)
+            with pytest.raises(KafkaTimeoutError, match=two):
+                async with broadcast.subscribe(two):
+                    pass
+        await broadcast.publish(one, "still here")
+        assert await receive(staying, 1) == ["still here"]
 
 
 async def test_no_message_arrives_from_a_channel_that_was_left(topics: tuple[str, str]) -> None:
