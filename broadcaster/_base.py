@@ -193,7 +193,11 @@ class Broadcast:
         connection, self._connection = self._connection, None
         if connection is not None:
             connection.end(None)
-            await self._release(connection)
+            if connection.loop.is_closed():
+                # Drivers cannot close a connection of a closed loop. Its loop dropped it.
+                await _log_failure("disconnect", self._release(connection))
+            else:
+                await self._release(connection)
             return
         if self._opening is not None:
             self._opening.end(None)

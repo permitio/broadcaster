@@ -831,11 +831,16 @@ def test_connect_replaces_a_connection_whose_event_loop_closed(*, cancel_tasks: 
     gc.collect()
 
 
-def test_disconnect_releases_the_backend_of_a_closed_event_loop() -> None:
+@pytest.mark.parametrize("disconnect_error", [None, RuntimeError("Event loop is closed")])
+def test_disconnect_releases_the_backend_of_a_closed_event_loop(
+    disconnect_error: Exception | None, caplog: pytest.LogCaptureFixture
+) -> None:
     broadcast, backend = make_broadcast()
     asyncio.run(broadcast.connect())
+    backend.disconnect_error = disconnect_error
     asyncio.run(broadcast.disconnect())
     assert backend.calls == ["connect", "disconnect"]
+    assert ("disconnect failed" in caplog.text) is (disconnect_error is not None)
 
 
 async def test_a_second_running_event_loop_is_refused() -> None:
