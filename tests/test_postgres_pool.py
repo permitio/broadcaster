@@ -43,6 +43,15 @@ class Database:
         assert isinstance(count, int)
         return count
 
+    async def connection_ids(self) -> set[int]:
+        rows = await self._admin.fetch(
+            "SELECT pid FROM pg_stat_activity WHERE application_name = $1", self._application
+        )
+        return {row["pid"] for row in rows}
+
+    async def kill_connection(self, connection_id: int) -> None:
+        await self._admin.fetch("SELECT pg_terminate_backend($1)", connection_id)
+
     async def kill_connections(self) -> None:
         await self._admin.fetch(
             "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1",
@@ -419,3 +428,24 @@ async def test_a_broadcast_connects_again_after_it_lost_its_connection(database:
         await broadcast.publish("chatroom", "hello")
         assert await receive(subscriber, 1) == ["hello"]
     await broadcast.disconnect()
+
+
+async def test_a_lost_connection_is_not_followed_by_an_older_idle_one(database: Database) -> None:
+    """The idle ones may be ending too, and the pool notices that late."""
+    backend = PostgresBackend(database.url)
+    await backend.connect()
+    before = await database.connection_ids()
+    assert backend._conn is not None
+    await database.kill_connection(backend._conn.get_server_pid())
+    assert await within(backend.next_published()) is None
+    await backend.disconnect()
+    await backend.connect()
+    assert backend._conn.get_server_pid() not in before
+    await backend.disconnect()
+
+
+async def test_leaving_a_subscription_while_the_connection_ends(database: Database) -> None:
+    for _ in range(10):
+        async with Broadcast(database.url) as broadcast, broadcast.subscribe("chatroom"):
+            await database.kill_connections()
+        await close_pools()

@@ -224,8 +224,13 @@ class PostgresBackend(BroadcastBackend):
         try:
             async with self._conn_lock:
                 await conn.remove_listener(channel, self._listener)
-        except (asyncpg.InterfaceError, asyncpg.PostgresConnectionError):
-            # A lost connection listens to nothing.
+        except (
+            asyncpg.InterfaceError,
+            asyncpg.InternalClientError,
+            asyncpg.PostgresConnectionError,
+        ):
+            # A lost connection listens to nothing. asyncpg raises InternalClientError
+            # between the server's goodbye and the end of the connection.
             logger.debug("Postgres connection unavailable at unsubscribe")
 
     @override
@@ -237,7 +242,10 @@ class PostgresBackend(BroadcastBackend):
     def _listener(self, _connection: object, _pid: int, channel: str, payload: str) -> None:
         self._listen_queue.put_nowait(Event(channel=channel, message=payload))
 
-    def _termination_listener(self, _connection: object) -> None:
+    async def _termination_listener(self, _connection: object) -> None:
+        # What ended this connection may be ending the idle ones, and the pool would hand
+        # those out until it notices. Expired connections are replaced instead.
+        await self._pool.expire_connections()
         self._listen_queue.put_nowait(None)
 
     @override
