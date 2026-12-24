@@ -4,6 +4,8 @@ import asyncio
 import logging
 import os
 import socket
+import ssl
+from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -274,6 +276,44 @@ async def test_a_failed_cleanup_does_not_hide_why_connect_failed(
     monkeypatch.setattr(AIOKafkaProducer, "stop", stop_and_fail)
     with pytest.raises(OSError, match="the consumer cannot connect"):
         await within(Broadcast(KAFKA_URL).connect())
+
+
+async def test_both_clients_use_the_settings_of_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clients: list[dict[str, Any]] = []
+
+    class RecordedClient:
+        def __init__(self, **options: Any) -> None:
+            clients.append(options)
+
+        async def start(self) -> None:
+            pass
+
+        async def stop(self) -> None:
+            pass
+
+    monkeypatch.setattr("broadcaster._backends.kafka.AIOKafkaProducer", RecordedClient)
+    monkeypatch.setattr("broadcaster._backends.kafka.AIOKafkaConsumer", RecordedClient)
+    settings = {
+        "KAFKA_SECURITY_PROTOCOL": "SASL_SSL",
+        "KAFKA_SASL_MECHANISM": "SCRAM-SHA-512",
+        "KAFKA_PLAIN_USERNAME": "alice",
+        "KAFKA_PLAIN_PASSWORD": "example",
+    }
+    for name, value in settings.items():
+        monkeypatch.setenv(name, value)
+    broadcast = Broadcast("kafka://one:9092,two:9093")
+    await broadcast._backend.connect()
+    assert len(clients) == 2
+    for options in clients:
+        assert options["bootstrap_servers"] == ["one:9092", "two:9093"]
+        assert options["security_protocol"] == "SASL_SSL"
+        assert options["sasl_mechanism"] == "SCRAM-SHA-512"
+        assert options["sasl_plain_username"] == "alice"
+        assert options["sasl_plain_password"] == settings["KAFKA_PLAIN_PASSWORD"]
+        assert options["ssl_context"].verify_mode is ssl.CERT_REQUIRED
+        assert options["ssl_context"].check_hostname
 
 
 @pytest.mark.parametrize("variable", ["KAFKA_SSL_CAFILE", "KAFKA_SSL_CERTFILE"])
