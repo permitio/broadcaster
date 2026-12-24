@@ -11,7 +11,7 @@ from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import NoPermissionError
 from redis.exceptions import TimeoutError as RedisTimeoutError
 
-from broadcaster import Broadcast, Event
+from broadcaster import Broadcast, BroadcastDisconnected, Event
 from broadcaster._backends import redis as redis_backend
 from broadcaster._backends._keepalive import tcp_keepalive_options
 from broadcaster._backends.base import override
@@ -209,6 +209,98 @@ async def test_publish_to_a_silent_redis_times_out_then_recovers(
             server.unpause()
         monkeypatch.setattr(redis_backend, "PUBLISH_TIMEOUT_SECONDS", 5)
         await broadcast.publish("chatroom", "after")
+
+
+async def test_disconnect_ends_every_publish_and_opens_nothing_again(server: RedisServer) -> None:
+    broadcast = Broadcast(server.url)
+    await broadcast.connect()
+    server.pause()
+    try:
+        publishing = [asyncio.create_task(broadcast.publish("chatroom", "lost")) for _ in range(3)]
+        await asyncio.sleep(0.2)
+        await within(broadcast.disconnect())
+        results = await within(asyncio.gather(*publishing, return_exceptions=True))
+    finally:
+        server.unpause()
+    assert [type(result) for result in results] == [RedisConnectionError] * 3
+
+
+async def test_disconnect_lets_a_publish_in_progress_finish(server: RedisServer) -> None:
+    async with Broadcast(server.url) as listening, listening.subscribe("chatroom") as subscriber:
+        broadcast = Broadcast(server.url)
+        await broadcast.connect()
+        publishing = [asyncio.create_task(broadcast.publish("chatroom", str(n))) for n in range(3)]
+        await asyncio.sleep(0)
+        await within(broadcast.disconnect())
+        results = await within(asyncio.gather(*publishing, return_exceptions=True))
+        assert [type(result) for result in results] == [type(None)] + [RedisConnectionError] * 2
+        assert await receive(subscriber, 1) == ["0"]
+
+
+async def test_disconnect_while_a_publish_connects_again(
+    server: RedisServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(redis_backend, "CLOSE_TIMEOUT_SECONDS", 0.1)
+    open_connection = asyncio.open_connection
+    connecting, gate = asyncio.Event(), asyncio.Event()
+
+    async def slow_open_connection(
+        **options: Any,
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        connecting.set()
+        await gate.wait()
+        return await open_connection(**options)
+
+    broadcast = Broadcast(server.url)
+    await broadcast.connect()
+    monkeypatch.setattr(asyncio, "open_connection", slow_open_connection)
+    server.cli("CLIENT", "KILL", "TYPE", "normal")
+    publishing = asyncio.create_task(broadcast.publish("chatroom", "late"))
+    await within(connecting.wait())
+    await within(broadcast.disconnect())
+    gate.set()
+    # The server fixture checks that no connection is left.
+    await within(publishing)
+
+
+async def test_disconnect_while_the_first_subscribe_connects(server: RedisServer) -> None:
+    broadcast = Broadcast(server.url)
+    await broadcast.connect()
+
+    async def subscribe() -> None:
+        async with broadcast.subscribe("chatroom"):
+            pass
+
+    server.pause()
+    try:
+        subscribing = asyncio.create_task(subscribe())
+        await asyncio.sleep(0.2)
+        await within(broadcast.disconnect())
+        with pytest.raises(BroadcastDisconnected):
+            await within(subscribing)
+    finally:
+        server.unpause()
+
+
+async def test_a_cancelled_subscribe_leaves_no_subscription(server: RedisServer) -> None:
+    async def subscribe() -> None:
+        async with broadcast.subscribe("cancelled"):
+            pass
+
+    async with Broadcast(server.url) as broadcast, broadcast.subscribe("other"):
+        server.pause()
+        try:
+            subscribing = asyncio.create_task(subscribe())
+            await asyncio.sleep(0.2)
+            subscribing.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await within(subscribing)
+        finally:
+            server.unpause()
+        # Redis answers in order, so it has seen the commands before this one.
+        async with broadcast.subscribe("next"):
+            channels = server.cli("PUBSUB", "CHANNELS").split()
+    assert sorted(channels) == ["next", "other"]
 
 
 async def test_connections_the_kernel_gives_up_on(

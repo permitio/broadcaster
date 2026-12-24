@@ -1,9 +1,9 @@
 import asyncio
+import contextlib
 import logging
 import re
 from collections import deque
 from collections.abc import AsyncGenerator, Callable
-from contextlib import asynccontextmanager
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlsplit
 
@@ -191,6 +191,7 @@ class _Publisher:
         self._connection = connection
         # One command at a time, so that replies match and messages keep their order.
         self._lock = asyncio.Lock()
+        self._closed = False
 
     async def publish(self, channel: str, message: str) -> None:
         async with _time_limit(PUBLISH_TIMEOUT_SECONDS, "complete a PUBLISH"), self._lock:
@@ -201,8 +202,15 @@ class _Publisher:
                 if not reused:
                     raise
                 await self._send(channel, message)
+            finally:
+                if self._closed:
+                    # close() may have found nothing to close, because this was connecting.
+                    await self._connection.disconnect(nowait=True)
 
     async def _send(self, channel: str, message: str) -> None:
+        if self._closed:
+            # redis-py would open the connection again.
+            raise RedisConnectionError("The Redis publishing connection was closed")
         try:
             await self._connection.send_command("PUBLISH", channel, message)
             await self._connection.read_response()
@@ -214,6 +222,11 @@ class _Publisher:
             raise
 
     async def close(self) -> None:
+        self._closed = True
+        # A publish in progress may finish. Those behind it do not start.
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(CLOSE_TIMEOUT_SECONDS), self._lock:
+                pass
         await _close(self._connection)
 
 
@@ -371,7 +384,7 @@ async def _close(connection: Connection) -> None:
         logger.debug("Closing a Redis connection failed: %s", type(error).__name__)
 
 
-@asynccontextmanager
+@contextlib.asynccontextmanager
 async def _time_limit(seconds: float, action: str) -> AsyncGenerator[None]:
     try:
         async with asyncio.timeout(seconds):
