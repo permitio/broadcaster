@@ -87,7 +87,18 @@ def _backend_for(url: str) -> BroadcastBackend:
 
 
 class Broadcast:
-    """Share one broker subscription per channel among local subscribers."""
+    """Share one broker subscription per channel among local subscribers.
+
+    Use it as an async context manager, or call ``connect()`` and ``disconnect()``.
+
+    Args:
+        url: Where the broker is. The scheme selects the backend: ``memory``, ``redis``,
+            ``rediss``, ``postgres``, ``postgresql``, ``kafka`` or ``pulsar``.
+
+    Raises:
+        ValueError: The URL or a setting of its backend is not valid.
+        ImportError: The driver of the backend is not installed.
+    """
 
     # On the class, for subclasses that set up their own backend without calling __init__.
     _connection: _Connection | None = None

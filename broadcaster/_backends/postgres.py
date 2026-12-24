@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 
 MAX_POOL_SIZE_VARIABLE = "BROADCASTER_PG_MAX_POOL_SIZE"
 DEFAULT_MAX_POOL_SIZE = 10
-# One connection listens, one is ready to publish.
+# One for a Broadcast that listens, one ready for another that publishes.
 MIN_POOL_SIZE = 2
 
 # Seconds to wait for a publish in progress, and then for the server, when a connection
@@ -59,9 +59,9 @@ DEFAULT_KEEPALIVE: dict[str, int] = {
 def split_keepalive_options(url: str) -> tuple[str, dict[str, int]]:
     """Return ``(url_without_keepalive_params, keepalive_options)``.
 
-    Unknown or absent parameters fall back to DEFAULT_KEEPALIVE; a value that is
-    not an integer raises ValueError (a typo in the URL should not silently turn
-    keepalive off).
+    An absent parameter has its value from DEFAULT_KEEPALIVE. Other parameters stay
+    in the URL. A value that is not an integer raises ValueError (a typo in the URL
+    should not silently turn keepalive off).
     """
     parts = urlsplit(url)
     options = dict(DEFAULT_KEEPALIVE)
