@@ -67,13 +67,18 @@ jobs:
           -s .github/scripts -p 'test_*.py'
 
   test:
-    name: Python ${{ matrix.python }}
+    name: Python ${{ matrix.python }} (${{ matrix.resolution }})
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         python: ['3.11', '3.12', '3.13', '3.14', '3.15']
+        resolution: [locked]
+        include:
+          # The oldest drivers in the published ranges. All of them have wheels for 3.11.
+          - python: '3.11'
+            resolution: lowest-direct
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -96,13 +101,18 @@ jobs:
         run: >-
           .github/scripts/ci-run.sh uv sync --locked
           --extra redis --extra kafka --extra postgres --extra test
+      - name: Replace the drivers with the oldest supported ones
+        if: matrix.resolution == 'lowest-direct'
+        run: >-
+          .github/scripts/ci-run.sh uv pip install --upgrade --resolution lowest-direct
+          --all-extras --group dev -r pyproject.toml
       - name: Start Redis, Postgres, Kafka and Pulsar
         id: services
-        if: matrix.python != '3.15'
         run: .github/scripts/ci-run.sh scripts/start
       - name: Run unit and integration tests
         env:
-          MARKERS: ${{ matrix.python == '3.15' && 'not integration' || '' }}
+          # Pulsar has no driver for Python 3.15.
+          MARKERS: ${{ matrix.python == '3.15' && 'not pulsar' || '' }}
         run: |
           .github/scripts/ci-run.sh scripts/test -m "$MARKERS" --junitxml="$RUNNER_TEMP/tests.xml"
           uv run --no-sync python -I .github/scripts/check-tests.py "$RUNNER_TEMP/tests.xml"
@@ -113,7 +123,7 @@ jobs:
           uv run --no-sync coverage json -o "$RUNNER_TEMP/coverage.json"
           uv run --no-sync python -I .github/scripts/check-coverage.py "$RUNNER_TEMP/coverage.json"
       - name: Shut down the test services
-        if: always() && steps.services.outcome != 'skipped' && matrix.python != '3.15'
+        if: always() && steps.services.outcome != 'skipped'
         run: docker compose down --volumes
 
   build:
