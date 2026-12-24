@@ -6,6 +6,13 @@ This history covers the [Permit.io distribution](https://pypi.org/project/permit
 
 See the [upgrade guide](MIGRATION.md) for what to check before you upgrade.
 
+Thanks for the pull requests behind parts of this version: @kaplanan
+([#31](https://github.com/permitio/broadcaster/pull/31)), @lollo89 ([#26](https://github.com/permitio/broadcaster/pull/26)),
+@moo-im-a-cow ([#9](https://github.com/permitio/broadcaster/pull/9)), @jshields
+([#27](https://github.com/permitio/broadcaster/pull/27)), @david-hamilton-bah
+([#6](https://github.com/permitio/broadcaster/pull/6)) and @vchomakov
+([#95](https://github.com/permitio/fastapi_websocket_pubsub/pull/95) of fastapi-websocket-pubsub).
+
 - Require Python 3.11 or newer.
 - Require aiokafka 0.9.0, asyncpg 0.32.0, pulsar-client 3.9.0 and redis 8.2.0 or newer in the
   extras. The `pulsar` extra no longer installs `anyio`.
