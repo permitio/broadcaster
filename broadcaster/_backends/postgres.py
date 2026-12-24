@@ -171,6 +171,8 @@ class PostgresBackend(BroadcastBackend):
         self._pool = await self._get_pool()
         conn = await self._pool.acquire()
         self._listen_queue: asyncio.Queue[Event | None] = asyncio.Queue()
+        # asyncpg refuses a second operation on a connection while one is running.
+        self._conn_lock = asyncio.Lock()
         conn.add_termination_listener(self._termination_listener)
         self._conn = conn
 
@@ -194,7 +196,8 @@ class PostgresBackend(BroadcastBackend):
     @override
     async def subscribe(self, channel: str) -> None:
         conn = self._connected()
-        await conn.add_listener(channel, self._listener)
+        async with self._conn_lock:
+            await conn.add_listener(channel, self._listener)
 
     @override
     async def unsubscribe(self, channel: str) -> None:
@@ -202,7 +205,8 @@ class PostgresBackend(BroadcastBackend):
             return
         conn = self._conn
         try:
-            await conn.remove_listener(channel, self._listener)
+            async with self._conn_lock:
+                await conn.remove_listener(channel, self._listener)
         except (asyncpg.InterfaceError, asyncpg.PostgresConnectionError):
             # A lost connection listens to nothing.
             logger.debug("Postgres connection unavailable at unsubscribe")
@@ -210,7 +214,8 @@ class PostgresBackend(BroadcastBackend):
     @override
     async def publish(self, channel: str, message: str) -> None:
         conn = self._connected()
-        await conn.execute("SELECT pg_notify($1, $2);", channel, message)
+        async with self._conn_lock:
+            await conn.execute("SELECT pg_notify($1, $2);", channel, message)
 
     def _listener(self, _connection: object, _pid: int, channel: str, payload: str) -> None:
         self._listen_queue.put_nowait(Event(channel=channel, message=payload))

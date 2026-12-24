@@ -127,6 +127,35 @@ def test_a_bad_limit_is_refused_with_a_clear_error(
         Broadcast(PG_URL)
 
 
+# --- one connection shared by publish, subscribe and unsubscribe -----------------
+
+
+async def test_concurrent_publishes_on_one_broadcast(database: Database) -> None:
+    messages = [str(number) for number in range(20)]
+    async with (
+        Broadcast(database.url) as broadcast,
+        broadcast.subscribe("chatroom") as subscriber,
+    ):
+        await asyncio.gather(*(broadcast.publish("chatroom", message) for message in messages))
+        assert await receive(subscriber, 20) == messages
+
+
+async def test_leaving_a_channel_while_publishing_stops_listening_to_it(database: Database) -> None:
+    async with Broadcast(database.url) as broadcast, broadcast.subscribe("stays") as subscriber:
+        async with broadcast.subscribe("leaves"):
+            publishing = asyncio.gather(
+                *(broadcast.publish("stays", str(number)) for number in range(20))
+            )
+            await asyncio.sleep(0)
+        await publishing
+        assert len(await receive(subscriber, 20)) == 20
+        backend = broadcast._backend
+        assert isinstance(backend, PostgresBackend)
+        assert backend._conn is not None
+        listening = await backend._conn.fetch("SELECT pg_listening_channels()")
+        assert [row[0] for row in listening] == ["stays"]
+
+
 # --- pools and event loops ---------------------------------------------------------
 
 
