@@ -118,6 +118,8 @@ class Broadcast:
 
     # On the class, for subclasses that set up their own backend without calling __init__.
     _connection: _Connection | None = None
+    # The one that connect() is opening.
+    _opening: _Connection | None = None
     _loop: asyncio.AbstractEventLoop | None = None
     _connect_lock: asyncio.Lock
     _release_task: asyncio.Task[None] | None = None
@@ -149,59 +151,81 @@ class Broadcast:
         a connection whose event loop has closed.
 
         Raises:
+            BroadcastDisconnected: disconnect() was called meanwhile.
             RuntimeError: The broadcast is connected in another event loop that is open.
         """
         self._enter_loop()
         async with self._connect_lock:
-            if self._connection is not None:
-                if not self._connection.ended:
-                    return
-                await _log_failure("disconnect", self.disconnect())
-            if self._release_task is not None and not self._release_task.done():
-                await asyncio.wait({self._release_task})
+            if self._connection is not None and not self._connection.ended:
+                return
+            self._opening = _Connection()
             try:
-                await self._backend.connect()
-            except BaseException:
-                await _log_failure("disconnect", self._release(None))
-                raise
-            connection = _Connection()
-            connection.listener_task = asyncio.create_task(self._listener(connection))
-            self._connection = connection
+                self._connection = await self._open(self._opening)
+            finally:
+                self._opening = None
+
+    async def _open(self, connection: _Connection) -> _Connection:
+        if self._connection is not None:
+            await _log_failure("disconnect", self.disconnect())
+        await self._released()
+        connection.check_opening()
+        try:
+            await connection.run(self._backend.connect(), outlives_caller=False)
+            connection.check_opening()
+        except BaseException:
+            await _log_failure("disconnect", self._release(connection))
+            raise
+        connection.listener_task = asyncio.create_task(self._listener(connection))
+        return connection
 
     async def disconnect(self) -> None:
         """End every subscriber and release the backend.
 
-        Does nothing when the broadcast is not connected. The backend is released even
-        when the caller is cancelled meanwhile. An error that ended the listener is not
-        raised here: it was logged, and the subscribers got it.
+        Does nothing when the broadcast is not connected. Ends a connect() that is under
+        way, and waits for a disconnect() that is. The backend is released even when the
+        caller is cancelled meanwhile. An error that ended the listener is not raised
+        here: it was logged, and the subscribers got it.
 
         Raises:
             RuntimeError: The broadcast is connected in another event loop that is open.
         """
         self._enter_loop()
         connection, self._connection = self._connection, None
-        if connection is None:
+        if connection is not None:
+            connection.end(None)
+            await self._release(connection)
             return
-        connection.end(None)
-        await self._release(connection)
+        if self._opening is not None:
+            self._opening.end(None)
+            # connect() holds the lock until it has released what it opened.
+            async with self._connect_lock:
+                pass
+        await self._released()
+
+    async def _released(self) -> None:
+        """Wait for a disconnect() whose caller went on, or was cancelled."""
+        if self._release_task is not None and not self._release_task.done():
+            await asyncio.wait({self._release_task})
 
     def _enter_loop(self) -> None:
-        """Leave behind the lock and the task of an earlier event loop."""
+        """Leave behind what belongs to an earlier event loop."""
         loop = asyncio.get_running_loop()
         if self._loop is loop:
             return
-        if self._connection is not None:
-            self._connection.check_loop()
+        if (connection := self._connection or self._opening) is not None:
+            connection.check_loop()
         self._loop = loop
+        self._opening = None
         self._connect_lock = asyncio.Lock()
         self._release_task = None
 
-    async def _release(self, connection: _Connection | None) -> None:
+    async def _release(self, connection: _Connection) -> None:
         async def release() -> None:
-            if connection is not None and not connection.loop.is_closed():
-                connection.listener_task.cancel()
-                await asyncio.wait({connection.listener_task, *connection.updates})
-            await self._backend.disconnect()
+            try:
+                await connection.stop()
+            finally:
+                # The end of the event loop cancels this task too.
+                await self._backend.disconnect()
 
         task = self._release_task = asyncio.create_task(release())
         try:
@@ -313,7 +337,7 @@ class Broadcast:
 class _Connection:
     """What a Broadcast keeps from one connect() to the disconnect() after it."""
 
-    listener_task: asyncio.Task[None]
+    listener_task: asyncio.Task[None] | None = None
 
     def __init__(self) -> None:
         self.loop = asyncio.get_running_loop()
@@ -346,7 +370,7 @@ class _Connection:
             update.cancel()
 
     async def run(self, update: Coroutine[Any, Any, None], *, outlives_caller: bool) -> None:
-        """Run an update of the channels, until the connection ends."""
+        """Run a connect or an update of the channels, until the connection ends."""
         task = asyncio.create_task(update)
         self.updates.add(task)
         task.add_done_callback(self.updates.discard)
@@ -359,6 +383,21 @@ class _Connection:
             raise
         if not (self.ended and task.cancelled()):
             task.result()
+
+    async def stop(self) -> None:
+        """Cancel the listener, and wait until nothing uses the backend."""
+        if self.loop.is_closed():
+            return
+        tasks = set(self.updates)
+        if self.listener_task is not None:
+            self.listener_task.cancel()
+            tasks.add(self.listener_task)
+        if tasks:
+            await asyncio.wait(tasks)
+
+    def check_opening(self) -> None:
+        if self.ended:
+            raise BroadcastDisconnected("The broadcast was disconnected while it was connecting")
 
     def check_loop(self) -> None:
         if not self.loop.is_closed() and self.loop is not asyncio.get_running_loop():

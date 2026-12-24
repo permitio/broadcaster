@@ -552,6 +552,7 @@ async def test_publishing_alone_says_that_the_connection_is_lost(database: Datab
     await broadcast.publish("chatroom", "before")
     assert broadcast._connection is not None
     listener = broadcast._connection.listener_task
+    assert listener is not None
     await database.kill_connections()
     await within(asyncio.wait({listener}))
     with pytest.raises(BroadcastDisconnected, match="connect again") as raised:

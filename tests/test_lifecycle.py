@@ -340,6 +340,78 @@ async def test_connect_waits_for_a_cancelled_disconnect_to_finish() -> None:
     await broadcast.disconnect()
 
 
+async def test_a_second_disconnect_waits_until_the_backend_is_released() -> None:
+    broadcast, backend = make_broadcast()
+    await broadcast.connect()
+    backend.gate = asyncio.Event()
+    first = asyncio.create_task(broadcast.disconnect())
+    await settle()
+    second = asyncio.create_task(broadcast.disconnect())
+    await settle()
+    assert not second.done()
+    backend.gate.set()
+    await within(second)
+    assert backend.connections == 0
+    await within(first)
+    assert backend.calls == ["connect", "disconnect"]
+
+
+async def test_disconnect_ends_a_connect_in_progress() -> None:
+    broadcast, backend = make_broadcast()
+    backend.gate = asyncio.Event()
+    connecting = asyncio.create_task(broadcast.connect())
+    await settle()
+    disconnecting = asyncio.create_task(broadcast.disconnect())
+    await settle()
+    calls, waited = list(backend.calls), not disconnecting.done()
+    backend.gate.set()
+    await within(disconnecting)
+    # The backend stopped connecting, and released what it opened before anyone went on.
+    assert calls == ["connect", "disconnect"]
+    assert waited
+    assert backend.connections == 0
+    with pytest.raises(BroadcastDisconnected, match="while it was connecting"):
+        await within(connecting)
+
+    async with broadcast:
+        assert await exchange(broadcast) == "hi"
+
+
+async def test_disconnect_ends_a_reconnect_that_still_releases_the_old_connection() -> None:
+    broadcast, backend = make_broadcast()
+    await broadcast.connect()
+    await backend.feed.put(None)
+    await settle()
+    backend.gate = asyncio.Event()
+    connecting = asyncio.create_task(broadcast.connect())
+    await settle()
+    disconnecting = asyncio.create_task(broadcast.disconnect())
+    await settle()
+    backend.gate.set()
+    await within(disconnecting)
+    with pytest.raises(BroadcastDisconnected, match="while it was connecting"):
+        await within(connecting)
+    assert backend.calls == ["connect", "disconnect"]
+
+
+def test_a_disconnect_that_the_end_of_the_loop_cancels_releases_the_backend() -> None:
+    broadcast, backend = make_broadcast()
+    disconnecting: list[asyncio.Task[None]] = []
+
+    async def run() -> None:
+        await broadcast.connect()
+        disconnecting.append(asyncio.create_task(broadcast.disconnect()))
+        # One step for disconnect(), and one for the release to start waiting for the listener.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert backend.calls == ["connect"]
+
+    asyncio.run(run())
+    assert disconnecting[0].cancelled()
+    assert backend.calls == ["connect", "disconnect"]
+    assert backend.connections == 0
+
+
 async def test_disconnect_without_a_connection_does_nothing() -> None:
     broadcast, backend = make_broadcast()
     await broadcast.disconnect()
