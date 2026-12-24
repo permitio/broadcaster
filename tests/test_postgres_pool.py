@@ -50,12 +50,25 @@ class Database:
         )
         return {row["pid"] for row in rows}
 
+    async def last_command(self, connection_id: int) -> str:
+        command = await self._admin.fetchval(
+            "SELECT query FROM pg_stat_activity WHERE pid = $1", connection_id
+        )
+        assert isinstance(command, str)
+        return command
+
     async def kill_connection(self, connection_id: int) -> None:
         await self._admin.fetch("SELECT pg_terminate_backend($1)", connection_id)
 
     async def kill_connections(self) -> None:
         await self._admin.fetch(
             "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1",
+            self._application,
+        )
+
+    async def cancel_commands(self) -> None:
+        await self._admin.fetch(
+            "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE application_name = $1",
             self._application,
         )
 
@@ -290,6 +303,7 @@ class SilentProxy:
     def __init__(self) -> None:
         self._refusing = False
         self._silent: set[asyncio.StreamWriter] = set()
+        self._to_postgres: set[asyncio.StreamWriter] = set()
         self._writers: set[asyncio.StreamWriter] = set()
         self._server: asyncio.Server
         self._handlers: set[asyncio.Task[None]] = set()
@@ -312,6 +326,7 @@ class SilentProxy:
 
         async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
             pg_reader, pg_writer = await asyncio.open_connection(host, port)
+            self._to_postgres.add(pg_writer)
             try:
                 await asyncio.gather(forward(reader, pg_writer), forward(pg_reader, writer))
             finally:
@@ -327,9 +342,19 @@ class SilentProxy:
     def failover(self) -> None:
         self._silent |= self._writers
 
+    def lose_commands(self) -> None:
+        """Swallow what goes to Postgres, and still forward what comes from it."""
+        self._silent |= self._to_postgres
+
     def silence(self) -> None:
         self.failover()
         self._refusing = True
+
+    def say_goodbye(self) -> None:
+        """Send what a server that shuts down sends, some time before it closes."""
+        fields = b"SFATAL\0C57P01\0Mterminating connection\0\0"
+        for writer in self._writers - self._to_postgres:
+            writer.write(b"E" + (len(fields) + 4).to_bytes(4) + fields)
 
     async def close(self) -> None:
         await asyncio.sleep(0.1)  # asyncpg's cancel request may still be arriving
@@ -371,7 +396,7 @@ async def test_nothing_waits_long_for_a_silent_server(
     monkeypatch: pytest.MonkeyPatch,
     ending: Callable[[SilentProxy], None],
 ) -> None:
-    monkeypatch.setattr("broadcaster._backends.postgres.COMMAND_TIMEOUT", 0.3)
+    monkeypatch.setattr("broadcaster._backends.postgres.COMMAND_TIMEOUT", 1.0)
     async with (
         Broadcast(proxy.url_to(database)) as broadcast,
         broadcast.subscribe("chatroom") as subscriber,
@@ -379,7 +404,7 @@ async def test_nothing_waits_long_for_a_silent_server(
         async with broadcast.subscribe("left while silent"):
             ending(proxy)
             leaving_at = asyncio.get_running_loop().time()
-        assert asyncio.get_running_loop().time() - leaving_at < 2
+        assert asyncio.get_running_loop().time() - leaving_at < 4
         publishing = [broadcast.publish("chatroom", str(number)) for number in range(3)]
         errors = await within(asyncio.gather(*publishing, return_exceptions=True))
         assert all(
@@ -393,10 +418,10 @@ async def test_nothing_waits_long_for_a_silent_server(
 async def test_a_publish_that_gets_no_answer_says_so(
     database: Database, proxy: SilentProxy, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("broadcaster._backends.postgres.COMMAND_TIMEOUT", 0.3)
+    monkeypatch.setattr("broadcaster._backends.postgres.COMMAND_TIMEOUT", 1.0)
     async with Broadcast(proxy.url_to(database)) as broadcast:
         proxy.silence()
-        with pytest.raises(TimeoutError, match=r"Postgres did not answer within 0\.3 s"):
+        with pytest.raises(TimeoutError, match="Postgres did not answer within 1 s"):
             await within(broadcast.publish("chatroom", "lost"))
 
 
@@ -404,7 +429,7 @@ async def test_a_publish_that_gets_no_answer_says_so(
 async def test_a_silent_connection_is_not_followed_by_a_silent_idle_one(
     database: Database, proxy: SilentProxy, monkeypatch: pytest.MonkeyPatch, *, publishes: bool
 ) -> None:
-    monkeypatch.setattr("broadcaster._backends.postgres.COMMAND_TIMEOUT", 0.3)
+    monkeypatch.setattr("broadcaster._backends.postgres.COMMAND_TIMEOUT", 1.0)
     monkeypatch.setattr("broadcaster._backends.postgres.RELEASE_TIMEOUT", 0.3)
     # asyncpg closes the idle connection in a task of its own, whose timeout nobody awaits.
     asyncio.get_running_loop().set_exception_handler(lambda _loop, _context: None)
@@ -417,6 +442,158 @@ async def test_a_silent_connection_is_not_followed_by_a_silent_idle_one(
     async with Broadcast(url) as one, Broadcast(url) as two:
         await within(one.publish("chatroom", "hello"))
         await within(two.publish("chatroom", "hello"))
+
+
+@pytest.mark.parametrize("ending", [SilentProxy.silence, SilentProxy.failover])
+async def test_a_quiet_subscriber_learns_that_the_server_went_silent(
+    database: Database,
+    proxy: SilentProxy,
+    monkeypatch: pytest.MonkeyPatch,
+    ending: Callable[[SilentProxy], None],
+) -> None:
+    monkeypatch.setattr("broadcaster._backends.postgres.COMMAND_TIMEOUT", 1.0)
+    monkeypatch.setattr("broadcaster._backends.postgres.QUIET_SECONDS_BEFORE_CHECK", 0.1)
+    async with (
+        Broadcast(proxy.url_to(database)) as broadcast,
+        broadcast.subscribe("chatroom") as subscriber,
+    ):
+        ending(proxy)
+        with pytest.raises(BroadcastDisconnected) as raised:
+            await within(subscriber.get())
+        assert isinstance(raised.value.__cause__, TimeoutError)
+
+
+async def test_a_connection_that_a_check_gave_up_is_released_at_once(
+    database: Database, proxy: SilentProxy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("broadcaster._backends.postgres.COMMAND_TIMEOUT", 1.0)
+    monkeypatch.setattr("broadcaster._backends.postgres.QUIET_SECONDS_BEFORE_CHECK", 0.1)
+    url = proxy.url_to(database)
+    async with Broadcast(url) as broadcast, broadcast.subscribe("chatroom") as subscriber:
+        proxy.failover()
+        with pytest.raises(BroadcastDisconnected):
+            await within(subscriber.get())
+        await within(broadcast.disconnect(), 0.5)
+    assert await within(_round_trip(url)) == ["hello"]
+
+
+@pytest.mark.parametrize("checks", [True, False])
+async def test_a_command_after_the_goodbye_of_the_server_ends_the_subscriber(
+    database: Database, proxy: SilentProxy, monkeypatch: pytest.MonkeyPatch, *, checks: bool
+) -> None:
+    """asyncpg closes the connection then, without telling its termination listener."""
+    if checks:
+        monkeypatch.setattr("broadcaster._backends.postgres.QUIET_SECONDS_BEFORE_CHECK", 0.3)
+    async with (
+        Broadcast(proxy.url_to(database)) as broadcast,
+        broadcast.subscribe("chatroom") as subscriber,
+    ):
+        proxy.say_goodbye()
+        await asyncio.sleep(0.1)
+        if not checks:
+            with pytest.raises((asyncpg.InterfaceError, BroadcastDisconnected)):
+                await within(broadcast.publish("chatroom", "lost"))
+        with pytest.raises(Unsubscribed):
+            await within(subscriber.get())
+
+
+async def test_a_message_that_arrives_during_a_failing_check_is_delivered(
+    database: Database, proxy: SilentProxy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("broadcaster._backends.postgres.COMMAND_TIMEOUT", 1.0)
+    monkeypatch.setattr("broadcaster._backends.postgres.QUIET_SECONDS_BEFORE_CHECK", 0.1)
+    async with (
+        Broadcast(database.url) as publisher,
+        Broadcast(proxy.url_to(database)) as broadcast,
+        broadcast.subscribe("chatroom") as subscriber,
+    ):
+        proxy.lose_commands()
+        await asyncio.sleep(0.5)
+        await publisher.publish("chatroom", "one")
+        await publisher.publish("chatroom", "two")
+        assert await receive(subscriber, 2) == ["one", "two"]
+        with pytest.raises((Unsubscribed, BroadcastDisconnected)):
+            await within(subscriber.get())
+
+
+async def test_checks_do_not_disturb_what_else_uses_the_connection(
+    database: Database, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr("broadcaster._backends.postgres.QUIET_SECONDS_BEFORE_CHECK", 0.0)
+    messages = [str(number) for number in range(200)]
+
+    async def come_and_go() -> None:
+        for _ in range(50):
+            async with broadcast.subscribe("another"):
+                await asyncio.sleep(0)
+
+    async def publish(publisher: Broadcast, numbers: list[str]) -> None:
+        for number in numbers:
+            await publisher.publish("chatroom", number)
+            await asyncio.sleep(0.001)
+
+    async with (
+        Broadcast(database.url) as other,
+        Broadcast(database.url) as broadcast,
+        broadcast.subscribe("chatroom") as subscriber,
+    ):
+        await asyncio.gather(
+            come_and_go(), publish(broadcast, messages[:100]), publish(other, messages[100:])
+        )
+        received = await receive(subscriber, 200)
+    assert [number for number in received if int(number) < 100] == messages[:100]
+    assert [number for number in received if int(number) >= 100] == messages[100:]
+    assert not caplog.records
+
+
+async def test_a_check_that_fails_on_a_live_server_does_not_end_the_subscriber(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("broadcaster._backends.postgres.QUIET_SECONDS_BEFORE_CHECK", 0.0)
+    async with (
+        Broadcast(database.url) as broadcast,
+        broadcast.subscribe("chatroom") as subscriber,
+    ):
+        for _ in range(100):
+            await database.cancel_commands()
+        await broadcast.publish("chatroom", "hello")
+        assert await receive(subscriber, 1) == ["hello"]
+
+
+async def test_a_connection_that_ends_around_a_check_ends_the_subscriber(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("broadcaster._backends.postgres.QUIET_SECONDS_BEFORE_CHECK", 0.0)
+    for _ in range(20):
+        async with (
+            Broadcast(database.url) as broadcast,
+            broadcast.subscribe("chatroom") as subscriber,
+        ):
+            await database.kill_connections()
+            with pytest.raises(Unsubscribed):
+                await within(subscriber.get())
+
+
+async def test_only_a_quiet_connection_is_checked(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("broadcaster._backends.postgres.QUIET_SECONDS_BEFORE_CHECK", 0.5)
+    async with (
+        Broadcast(database.url) as publisher,
+        Broadcast(database.url) as broadcast,
+        broadcast.subscribe("chatroom") as subscriber,
+    ):
+        backend = broadcast._backend
+        assert isinstance(backend, PostgresBackend)
+        assert backend._conn is not None
+        listening = backend._conn.get_server_pid()
+        for _ in range(20):
+            await publisher.publish("chatroom", "hello")
+            await asyncio.sleep(0.05)
+        assert "LISTEN" in await database.last_command(listening)
+        assert await receive(subscriber, 20) == ["hello"] * 20
+        await asyncio.sleep(1)
+        assert await database.last_command(listening) == "SELECT 1"
 
 
 @pytest.mark.parametrize("turns", [1, 5, 8])

@@ -30,9 +30,10 @@ See the [upgrade guide](MIGRATION.md) for what to check before you upgrade.
 - PostgreSQL: keep one pool per event loop and open it with 2 connections instead of 10. Run
   one operation at a time on a connection, and wait at most 10 seconds for the server to
   answer it. Let a publish in progress finish on `disconnect()`, and wait at most 10 seconds
-  for a connection to be released. Replace idle connections after one is lost. Limit how long
-  unacknowledged data waits on Linux. Refuse to subscribe to a channel name of more than
-  63 bytes.
+  for a connection to be released. Replace idle connections after one is lost. Check a quiet
+  connection every 15 seconds, and end subscribers when the server does not answer. End them
+  too when the connection closes just as a command starts. Limit how long unacknowledged data
+  waits on Linux. Refuse to subscribe to a channel name of more than 63 bytes.
 - Kafka: keep the other channels, and their position, when a channel is added or left, also
   during an outage. Return from `subscribe()` once the topic is assigned. Refuse credentials
   in the URL and channels that are not valid topic names.

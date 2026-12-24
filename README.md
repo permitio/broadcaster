@@ -151,6 +151,10 @@ use `?keepalives=0` to disable probes.
 postgres://localhost/broadcaster?keepalives_idle=60&keepalives_interval=15&keepalives_count=4
 ```
 
+A proxy can answer these probes for a server that went silent. So after 15 seconds without a
+message the backend also sends `SELECT 1`. If there is no answer within 10 seconds, every
+subscriber ends with `BroadcastDisconnected`.
+
 A `publish()` or `subscribe()` that Postgres does not answer within 10 seconds raises
 `TimeoutError`. If Postgres does not answer the cancellation either, the connection is closed
 10 seconds later and every subscriber ends. `connect()` gives up after 60 seconds.

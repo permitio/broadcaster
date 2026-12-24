@@ -26,6 +26,8 @@ MIN_POOL_SIZE = 2
 # Seconds to wait for the server to run one command. asyncpg then asks it to cancel the
 # command, waits as long again, and closes the connection if that goes unanswered too.
 COMMAND_TIMEOUT = 10.0
+# Seconds without a message before the backend asks the server for a sign of life.
+QUIET_SECONDS_BEFORE_CHECK = 15.0
 # Seconds to wait for a publish in progress, and then for the server, when a connection
 # goes back to the pool.
 RELEASE_TIMEOUT = 10.0
@@ -265,6 +267,12 @@ class PostgresBackend(BroadcastBackend):
                 raise TimeoutError(
                     f"Postgres did not answer within {COMMAND_TIMEOUT:g} s"
                 ) from None
+            except asyncpg.InternalClientError as error:
+                # An operation between the server's goodbye and the end of the connection.
+                # asyncpg closes the connection then, but tells no termination listener
+                # and not the pool. terminate() does.
+                conn.terminate()
+                raise asyncpg.InterfaceError("The Postgres connection was lost") from error
 
     @override
     async def subscribe(self, channel: str) -> None:
@@ -283,15 +291,9 @@ class PostgresBackend(BroadcastBackend):
         try:
             async with self._exclusive_connection() as conn:
                 await conn.remove_listener(channel, self._listener)
-        except (
-            TimeoutError,
-            asyncpg.InterfaceError,
-            asyncpg.InternalClientError,
-            asyncpg.PostgresConnectionError,
-        ):
+        except (TimeoutError, asyncpg.InterfaceError, asyncpg.PostgresConnectionError):
             # A lost connection listens to nothing, and asyncpg drops what still arrives
-            # after a timeout. It raises InternalClientError between the server's goodbye
-            # and the end of the connection.
+            # after a timeout.
             logger.debug("Postgres connection unavailable at unsubscribe")
 
     @override
@@ -311,4 +313,39 @@ class PostgresBackend(BroadcastBackend):
 
     @override
     async def next_published(self) -> Event | None:
-        return await self._listen_queue.get()
+        """Return the next event, or None once the connection is lost.
+
+        Raises:
+            TimeoutError: The server went silent.
+        """
+        while True:
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(QUIET_SECONDS_BEFORE_CHECK):
+                    return await self._listen_queue.get()
+            await self._check_connection()
+
+    async def _check_connection(self) -> None:
+        """Raise TimeoutError when the server does not answer.
+
+        TCP keepalive does not notice a server that went silent behind a proxy, because the
+        proxy answers it.
+        """
+        conn = self._conn
+        if conn is None or self._conn_lock.locked():
+            # Disconnecting, or the operation in progress finds out.
+            return
+        try:
+            async with self._exclusive_connection():
+                await conn.execute("SELECT 1")
+        except TimeoutError:
+            if self._listen_queue.empty():
+                # At once, or disconnect() would wait for this server too.
+                conn.remove_termination_listener(self._termination_listener)
+                conn.terminate()
+                raise
+            # What arrived meanwhile comes first. The next check, or the end of the
+            # connection, ends the subscribers.
+        except (asyncpg.PostgresError, asyncpg.InterfaceError):
+            # An error is an answer too. If it says that the connection is lost, the
+            # termination listener ends the subscribers.
+            logger.debug("Postgres refused a check of the connection")
