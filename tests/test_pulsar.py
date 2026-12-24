@@ -89,7 +89,7 @@ class FakeClient:
 @pytest.fixture
 def client(monkeypatch: pytest.MonkeyPatch) -> FakeClient:
     client = FakeClient()
-    monkeypatch.setattr("pulsar.Client", lambda _url: client)
+    monkeypatch.setattr("broadcaster._backends.pulsar.pulsar.Client", lambda _url: client)
     return client
 
 
@@ -168,7 +168,7 @@ async def test_a_failed_connect_is_left_to_the_caller(
     def refuse(_url: str) -> None:
         raise RuntimeError("no broker")
 
-    monkeypatch.setattr("pulsar.Client", refuse)
+    monkeypatch.setattr("broadcaster._backends.pulsar.pulsar.Client", refuse)
     with pytest.raises(RuntimeError, match="no broker"):
         await Broadcast("pulsar://localhost").connect()
     assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
