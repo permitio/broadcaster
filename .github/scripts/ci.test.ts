@@ -7,6 +7,7 @@ import { test, type TestContext } from 'node:test';
 import { parse } from 'yaml';
 
 interface Step {
+  if?: string;
   uses?: string;
   run?: string;
   with?: Record<string, unknown>;
@@ -21,6 +22,7 @@ interface Job {
   permissions?: Record<string, string>;
   'runs-on': string;
   'timeout-minutes': number;
+  strategy?: { matrix: { python: string[]; include: { python: string; resolution: string }[] } };
   steps: Step[];
 }
 
@@ -63,6 +65,25 @@ test('CI runs on all PRs and checks every job that can run on them', () => {
   assert.ok(comment.steps.every((step) => !step.uses));
 
   assert.deepEqual(gate.needs.toSorted(), Object.keys(jobs).toSorted());
+});
+
+test('CI tests each Python against the brokers, and the oldest drivers', () => {
+  const { strategy, steps } = validation.jobs['test'] ?? {};
+  const declared = readFileSync('pyproject.toml', 'utf8').matchAll(/Python :: (3\.\d+)"/gu);
+  assert.deepEqual(
+    Array.from(declared, ([, version]) => version),
+    ['3.11', '3.12', '3.13', '3.14', '3.15'],
+  );
+  assert.deepEqual(strategy?.matrix.python, ['3.11', '3.12', '3.13', '3.14', '3.15']);
+  assert.deepEqual(strategy.matrix.include, [{ python: '3.11', resolution: 'lowest-direct' }]);
+  const start = steps?.find((step) => step.run?.endsWith('scripts/start'));
+  assert.ok(start);
+  assert.equal(start.if, undefined);
+});
+
+test('a checkout uses an exact Python 3.14', () => {
+  // For 3.14, uv can choose an installed free-threaded build, which some drivers do not support.
+  assert.match(readFileSync('.python-version', 'utf8'), /^3\.14\.\d+\n$/u);
 });
 
 test('CI rejects failures, cancellations and unexpected skips', () => {
@@ -183,6 +204,7 @@ esac
   assert.notEqual(run(['redis']).status, 0);
   writeFileSync(join(cwd, 'dist/test.tar.gz'), 'sdist');
   assert.notEqual(run([]).status, 0);
+  assert.notEqual(run(['redis', 'pytest']).status, 0);
   assert.equal(run(['redis']).status, 0);
   const outputs = readFileSync(output, 'utf8');
   assert.match(

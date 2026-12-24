@@ -7,9 +7,7 @@ import { test } from 'node:test';
 import { InputError } from '#ci/input-error.ts';
 import { parseTrivy } from '#ci/trivy-report.ts';
 
-const runtime = ['asyncpg', 'aiokafka', 'redis', 'pulsar-client', 'anyio'].map((Name) => ({
-  Name,
-}));
+const runtime = ['asyncpg', 'aiokafka', 'redis', 'pulsar-client'].map((Name) => ({ Name }));
 const python = { Target: 'uv.lock', Type: 'uv', Packages: [...runtime, { Name: 'pytest' }] };
 const consumers = ['lowest-direct', 'highest'].map((resolution) => ({
   Packages: runtime,

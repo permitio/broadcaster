@@ -35,14 +35,16 @@ BROADCAST_URL=redis://localhost:6379 \
 
 Repeat the two-tab test. After stopping Uvicorn, run `docker compose down` in the same
 shell to stop the demo broker. To use a different service, set `BROADCAST_URL` to its
-[backend URL](../README.md#choose-a-backend) before starting Uvicorn.
+[backend URL](../README.md#choose-a-backend) before starting Uvicorn. For PostgreSQL from
+Docker Compose that is `postgres://postgres:postgres@localhost:5432/broadcaster`.
 
 ## How it works
 
 [The app](app.py) opens one `Broadcast` connection per worker during startup. For each
 WebSocket, it subscribes to `chatroom` before accepting the connection. One task forwards
 events to the browser while another publishes incoming messages. Closing the socket
-ends the subscription.
+ends the subscription. When the broker connection is lost, the app closes the sockets, and
+the next one that joins calls `connect()` again.
 
 [The browser client](templates/index.html) sends JSON and renders names and messages as
 plain text. The chat is inspired by [Pieter Noordhuis's PUB/SUB demo][original].

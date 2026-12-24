@@ -136,8 +136,8 @@ jobs:
                     "pnpm-lock.yaml": "pnpm"
                   },
                   "packages": {
-                    "uv": ["aiokafka", "anyio", "asyncpg", "pulsar-client", "redis", "pytest"],
-                    "pip": ["aiokafka", "anyio", "asyncpg", "pulsar-client", "redis"],
+                    "uv": ["aiokafka", "asyncpg", "pulsar-client", "redis", "pytest"],
+                    "pip": ["aiokafka", "asyncpg", "pulsar-client", "redis"],
                     "pnpm": ["typescript"]
                   }
                 },

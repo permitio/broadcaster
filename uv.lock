@@ -857,7 +857,7 @@ wheels = [
 
 [[package]]
 name = "permit-broadcaster"
-version = "0.2.7"
+version = "0.3.0"
 source = { editable = "." }
 dependencies = [
     { name = "typing-extensions", marker = "python_full_version < '3.12'" },
@@ -871,16 +871,10 @@ postgres = [
     { name = "asyncpg" },
 ]
 pulsar = [
-    { name = "anyio" },
     { name = "pulsar-client" },
 ]
 redis = [
     { name = "redis" },
-]
-test = [
-    { name = "pytest" },
-    { name = "pytest-asyncio" },
-    { name = "pytest-timeout" },
 ]
 
 [package.dev-dependencies]
@@ -909,17 +903,13 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "aiokafka", marker = "extra == 'kafka'", specifier = ">=0.15.0,<1" },
-    { name = "anyio", marker = "extra == 'pulsar'", specifier = ">=4.16.0,<5" },
+    { name = "aiokafka", marker = "extra == 'kafka'", specifier = ">=0.9.0,<1" },
     { name = "asyncpg", marker = "extra == 'postgres'", specifier = ">=0.32.0,<1" },
-    { name = "pulsar-client", marker = "extra == 'pulsar'", specifier = ">=3.13.0,<4" },
-    { name = "pytest", marker = "extra == 'test'", specifier = ">=9.2.0,<10" },
-    { name = "pytest-asyncio", marker = "extra == 'test'", specifier = ">=1.5.0,<2" },
-    { name = "pytest-timeout", marker = "extra == 'test'", specifier = ">=2.4.0,<3" },
-    { name = "redis", marker = "extra == 'redis'", specifier = ">=8.2.1,<9" },
-    { name = "typing-extensions", marker = "python_full_version < '3.12'", specifier = ">=4.16.0,<5" },
+    { name = "pulsar-client", marker = "extra == 'pulsar'", specifier = ">=3.9.0,<4" },
+    { name = "redis", marker = "extra == 'redis'", specifier = ">=8.2.0,<9" },
+    { name = "typing-extensions", marker = "python_full_version < '3.12'", specifier = ">=4.4.0,<5" },
 ]
-provides-extras = ["kafka", "postgres", "pulsar", "redis", "test"]
+provides-extras = ["kafka", "postgres", "pulsar", "redis"]
 
 [package.metadata.requires-dev]
 dev = [

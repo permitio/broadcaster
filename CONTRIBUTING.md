@@ -78,7 +78,11 @@ To focus on one service, start it by name, for example `scripts/start redis`. Ru
 `scripts/test -m 'integration and redis'`. If a host port is taken, change both the Compose
 port and test URL **before** starting the service. For example, set
 `BROADCASTER_REDIS_PORT=16379` and `BROADCASTER_REDIS_URL=redis://127.0.0.1:16379` in the
-environment. The other service names are `KAFKA`, `POSTGRES` and `PULSAR`.
+environment. The other service names are `KAFKA`, `POSTGRES` and `PULSAR`. The PostgreSQL URL
+needs the user, password and database in `docker-compose.yaml`.
+
+The Redis tests also start and remove containers of their own, and make certificates with the
+`openssl` command.
 
 ## Submit a change
 
@@ -97,9 +101,12 @@ Publishing is a separate maintainer action. A merge alone does not publish a pac
 2. In a reviewed PR, align `project.version` in `pyproject.toml` and `__version__` in
    `broadcaster/__init__.py`. Refresh the lockfile and [changelog](CHANGELOG.md). Run
    the tests and build. Merge after review and passing checks.
-3. Publish a GitHub Release at the merged commit. Match the tag to the package version,
-   with an optional `v` prefix. Use `X.Y.Z` for stable versions and mark `aN`, `bN` or
-   `rcN` suffixes as prereleases.
+3. Wait until CI passes on `master`, because a published release and its tag cannot be
+   replaced. Then publish a GitHub Release at the merged commit and let GitHub create the tag,
+   for example with `gh release create X.Y.Z --target <commit>`. Never push tags from a checkout:
+   one that fetched `encode/broadcaster` holds other tags of the same names. Match the tag to
+   the package version, with an optional `v` prefix. Use `X.Y.Z` for stable versions and mark
+   `aN`, `bN` or `rcN` suffixes as prereleases.
 4. The [release workflow](.github/workflows/release.yml) reruns validation and security
    checks. Review the commit and results before approving the `release` deployment.
    The workflow attests the validated artifacts and publishes to PyPI over OIDC.
@@ -107,4 +114,7 @@ Publishing is a separate maintainer action. A merge alone does not publish a pac
    files and checks provenance and software bill of materials attestations.
 
 If publishing or verification fails, inspect the workflow and PyPI package state before
-retrying. Keep long-lived upload credentials out of this process.
+retrying. If the commit is good, correct the cause and re-run the failed jobs. If the fix needs
+a new commit, release it as the next version. While PyPI has no file of the version, the other
+form of the tag (`vX.Y.Z` instead of `X.Y.Z`) can publish it from the new commit. Keep long-lived
+upload credentials out of this process.

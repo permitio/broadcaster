@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "permit-broadcaster"
-version = "0.2.7"
+version = "0.3.0"
 description = "Asynchronous broadcast channels for Python applications"
 authors = [{ name = "Permit.io, Ltd.", email = "support@permit.io" }]
 maintainers = [{ name = "Permit.io, Ltd.", email = "support@permit.io" }]
@@ -12,14 +12,23 @@ readme = "README.md"
 license = "BSD-3-Clause"
 license-files = ["LICENSE.md"]
 requires-python = ">=3.11"
-dependencies = ["typing-extensions>=4.16.0,<5; python_version < '3.12'"]
+# A floor is the oldest version that passes the tests. Raise it only when that version fails
+# them, or for a vulnerability in code that this package uses.
+dependencies = ["typing-extensions>=4.4.0,<5; python_version < '3.12'"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 5 - Production/Stable",
     "Environment :: Web Environment",
+    "Framework :: AsyncIO",
     "Intended Audience :: Developers",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Internet :: WWW/HTTP",
+    "Typing :: Typed",
 ]
 
 [project.urls]
@@ -27,11 +36,10 @@ Repository = "https://github.com/permitio/broadcaster"
 Changelog = "https://github.com/permitio/broadcaster/blob/master/CHANGELOG.md"
 
 [project.optional-dependencies]
-kafka = ["aiokafka>=0.15.0,<1"]
-postgres = ["asyncpg>=0.32.0,<1"]
-pulsar = ["pulsar-client>=3.13.0,<4", "anyio>=4.16.0,<5"]
-redis = ["redis>=8.2.1,<9"]
-test = ["pytest>=9.2.0,<10", "pytest-asyncio>=1.5.0,<2", "pytest-timeout>=2.4.0,<3"]
+kafka = ["aiokafka>=0.9.0,<1"]
+postgres = ["asyncpg>=0.32.0,<1"] # Older ones wait for the cancel request of a silent server.
+pulsar = ["pulsar-client>=3.9.0,<4"]
+redis = ["redis>=8.2.0,<9"] # Older ones fail to publish on a connection that timed out.
 
 [dependency-groups]
 dev = [

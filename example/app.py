@@ -34,6 +34,8 @@ async def homepage(request: Request) -> Response:
 
 async def chatroom_ws(websocket: WebSocket) -> None:
     """Subscribe before accepting the socket so the first message reaches its sender."""
+    # Does nothing while connected, and connects again after the broker connection was lost.
+    await broadcast.connect()
     async with broadcast.subscribe("chatroom") as subscriber:
         await websocket.accept()
         async with anyio.create_task_group() as group:
@@ -41,6 +43,7 @@ async def chatroom_ws(websocket: WebSocket) -> None:
             async def send_messages() -> None:
                 async for event in subscriber:
                     await websocket.send_text(event.message)
+                await websocket.close()
                 group.cancel_scope.cancel()
 
             group.start_soon(send_messages)
