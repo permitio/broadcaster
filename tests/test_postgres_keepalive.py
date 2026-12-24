@@ -91,6 +91,9 @@ def test_apply_tcp_keepalive_sets_the_options() -> None:
         idle_opt = getattr(socket, "TCP_KEEPIDLE", None) or getattr(socket, "TCP_KEEPALIVE", None)
         if idle_opt is not None:
             assert client.getsockopt(socket.IPPROTO_TCP, idle_opt) == 5
+        if hasattr(socket, "TCP_USER_TIMEOUT"):
+            # Unacknowledged data: as long as the probes take, 5 + 2 * 3 seconds.
+            assert client.getsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT) == 11000
     finally:
         client.close()
         peer.close()

@@ -124,7 +124,9 @@ publishes with another needs a limit of at least 2.
 
 The backend enables TCP keepalive to detect a silent peer during an idle `LISTEN`.
 The defaults are 30 seconds of inactivity, 10 seconds between probes and three missed
-probes where supported. Tune these URL parameters or use `?keepalives=0` to disable probes.
+probes where supported. On Linux the same time also limits how long sent data, such as a
+publish, waits for an acknowledgement (`TCP_USER_TIMEOUT`). Tune these URL parameters or
+use `?keepalives=0` to disable probes.
 
 ```text
 postgres://localhost/broadcaster?keepalives_idle=60&keepalives_interval=15&keepalives_count=4

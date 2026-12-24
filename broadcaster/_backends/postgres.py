@@ -79,6 +79,10 @@ def apply_tcp_keepalive(sock: socket.socket, idle: int, interval: int, count: in
     still gets SO_KEEPALIVE. Returns True if SO_KEEPALIVE was set. Never raises: a
     socket that refuses an option (e.g. a Unix socket) is left as is and the failure
     is logged.
+
+    The kernel sends no keepalive probes while sent data is unacknowledged; it
+    retransmits instead, for about 15 minutes on Linux. TCP_USER_TIMEOUT (Linux)
+    bounds that to the time keepalive takes.
     """
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
@@ -86,6 +90,8 @@ def apply_tcp_keepalive(sock: socket.socket, idle: int, interval: int, count: in
         logger.warning("could not enable SO_KEEPALIVE on the Postgres socket: %r", exc)
         return False
     options = tcp_keepalive_options(idle, interval, count)
+    if hasattr(socket, "TCP_USER_TIMEOUT") and min(idle, interval, count) > 0:
+        options[socket.TCP_USER_TIMEOUT] = (idle + interval * count) * 1000
     for option, value in options.items():
         if value <= 0:
             continue
