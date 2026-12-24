@@ -38,9 +38,10 @@ See the [upgrade guide](MIGRATION.md) for what to check before you upgrade.
   during an outage. Return from `subscribe()` once the topic is assigned. Refuse credentials
   in the URL and channels that are not valid topic names.
 - Kafka, Pulsar and Redis: skip messages that are not UTF-8 text.
-- Pulsar: end subscribers when a receiver fails. Start each connection with an empty queue.
+- Pulsar: deliver every message to every `Broadcast` that subscribes to its channel, not to one
+  of them. End subscribers when a receiver fails. Start each connection with an empty queue.
   Receive each channel in a thread of its own, so that many channels do not block the
-  application. Close the consumer of a cancelled `subscribe()`. Let the process exit when
+  application. Close the reader of a cancelled `subscribe()`. Let the process exit when
   its event loop ended without a `disconnect()`.
 - Type subscribers as async iterators of `Event`, and export `Subscriber` and
   `Unsubscribed`.

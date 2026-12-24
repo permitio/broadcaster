@@ -23,7 +23,7 @@ def _port_of(url: ParseResult) -> int | None:
     raise ValueError("The port in the Pulsar URL is not valid")
 
 
-async def _close(resource: pulsar.Producer | pulsar.Consumer | pulsar.Client) -> None:
+async def _close(resource: pulsar.Producer | pulsar.Reader | pulsar.Client) -> None:
     """Continue closing other resources even if the broker is unavailable."""
     try:
         await asyncio.to_thread(resource.close)
@@ -31,7 +31,7 @@ async def _close(resource: pulsar.Producer | pulsar.Consumer | pulsar.Client) ->
         logger.warning("Pulsar cleanup failed (%s)", type(exc).__name__)
 
 
-def _failed(opening: asyncio.Task[pulsar.Producer] | asyncio.Task[pulsar.Consumer]) -> bool:
+def _failed(opening: asyncio.Task[pulsar.Producer] | asyncio.Task[pulsar.Reader]) -> bool:
     return opening.done() and (opening.cancelled() or opening.exception() is not None)
 
 
@@ -42,7 +42,7 @@ async def _wait_for(task: asyncio.Task[Any]) -> None:
 
 
 async def _close_when_open(
-    opening: asyncio.Task[pulsar.Producer] | asyncio.Task[pulsar.Consumer],
+    opening: asyncio.Task[pulsar.Producer] | asyncio.Task[pulsar.Reader],
 ) -> None:
     await _wait_for(opening)
     if not _failed(opening):
@@ -104,17 +104,12 @@ class PulsarBackend(BroadcastBackend):
             return
 
         opening = asyncio.create_task(
-            asyncio.to_thread(
-                self._client.subscribe,
-                channel,
-                subscription_name=f"broadcast_subscription_{channel}",
-                consumer_type=pulsar.ConsumerType.Shared,
-            )
+            asyncio.to_thread(self._client.create_reader, channel, pulsar.MessageId.latest)
         )
         try:
             await asyncio.wait({opening})
         except asyncio.CancelledError:
-            # The thread goes on. Left open, its consumer would take messages of the channel.
+            # The thread goes on. Left open, its reader would go on receiving.
             self._close_in_background(opening)
             raise
         self._receiver_tasks[channel] = asyncio.create_task(
@@ -122,7 +117,7 @@ class PulsarBackend(BroadcastBackend):
         )
 
     def _close_in_background(
-        self, opening: asyncio.Task[pulsar.Producer] | asyncio.Task[pulsar.Consumer]
+        self, opening: asyncio.Task[pulsar.Producer] | asyncio.Task[pulsar.Reader]
     ) -> None:
         closing = asyncio.create_task(_close_when_open(opening))
         self._closing.add(closing)
@@ -168,20 +163,19 @@ class PulsarBackend(BroadcastBackend):
             raise item
         return item
 
-    async def _receiver(self, channel: str, consumer: pulsar.Consumer) -> None:
-        """Pass the messages of a channel on to next_published(), and close the consumer.
+    async def _receiver(self, channel: str, reader: pulsar.Reader) -> None:
+        """Pass the messages of a channel on to next_published(), and close the reader.
 
-        The Pulsar client reconnects by itself, so an error here means that the consumer
+        The Pulsar client reconnects by itself, so an error here means that the reader
         is of no more use. It is passed on too, and ends every subscriber.
         """
-        # receive() holds its thread until a message comes. A few channels would take every
+        # read_next() holds its thread until a message comes. A few channels would take every
         # thread that the event loop has for all else, publishing and DNS lookups included.
         thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="broadcaster-pulsar")
         loop = asyncio.get_running_loop()
         try:
             while True:
-                message = await loop.run_in_executor(thread, consumer.receive)
-                await asyncio.to_thread(consumer.acknowledge, message)
+                message = await loop.run_in_executor(thread, reader.read_next)
                 try:
                     content = message.data().decode()
                 except UnicodeDecodeError:
@@ -191,7 +185,7 @@ class PulsarBackend(BroadcastBackend):
         except Exception as exc:  # noqa: BLE001 - the driver's errors have no common base.
             await self._shared_queue.put(exc)
         finally:
-            # Ends the receive() that a cancelled receiver leaves behind. Python would wait
+            # Ends the read_next() that a cancelled receiver leaves behind. Python would wait
             # for its thread before it exits.
-            await _close(consumer)
+            await _close(reader)
             thread.shutdown(wait=False)

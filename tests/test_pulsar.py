@@ -1,10 +1,12 @@
-"""The Pulsar backend, on a client the tests control."""
+"""The Pulsar backend, on a client the tests control and against a real broker."""
 
 import asyncio
 import logging
+import os
 import queue
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from uuid import uuid4
 
 import pytest
 
@@ -16,6 +18,7 @@ from tests.helpers import receive, within
 pytestmark = [pytest.mark.integration, pytest.mark.pulsar]
 
 CONTENT = "message-content"
+PULSAR_URL = os.getenv("BROADCASTER_PULSAR_URL", "pulsar://localhost:6650")
 
 
 class FakeMessage:
@@ -26,22 +29,18 @@ class FakeMessage:
         return self._content
 
 
-class FakeConsumer:
-    """Like Pulsar's: receive() blocks its thread, and raises once the consumer is closed."""
+class FakeReader:
+    """Like Pulsar's: read_next() blocks its thread, and raises once the reader is closed."""
 
     def __init__(self) -> None:
         self.incoming: queue.Queue[bytes | Exception] = queue.Queue()
-        self.acknowledged = 0
         self.closed = False
 
-    def receive(self) -> FakeMessage:
+    def read_next(self) -> FakeMessage:
         item = self.incoming.get(timeout=10)
         if isinstance(item, Exception):
             raise item
         return FakeMessage(item)
-
-    def acknowledge(self, _message: FakeMessage) -> None:
-        self.acknowledged += 1
 
     def close(self) -> None:
         self.closed = True
@@ -49,12 +48,12 @@ class FakeConsumer:
 
 
 class FakeProducer:
-    def __init__(self, consumer: FakeConsumer) -> None:
-        self._consumer = consumer
+    def __init__(self, reader: FakeReader) -> None:
+        self._reader = reader
         self.closed = False
 
     def send(self, content: bytes) -> None:
-        self._consumer.incoming.put(content)
+        self._reader.incoming.put(content)
 
     def close(self) -> None:
         self.closed = True
@@ -62,22 +61,22 @@ class FakeProducer:
 
 class FakeClient:
     def __init__(self) -> None:
-        self.consumers: dict[str, FakeConsumer] = {}
+        self.readers: dict[str, FakeReader] = {}
         self.producers: list[FakeProducer] = []
         self.closed = False
         # The broker answers while this is set.
         self.answering = threading.Event()
         self.answering.set()
 
-    def subscribe(self, channel: str, **_options: object) -> FakeConsumer:
+    def create_reader(self, channel: str, _start: object) -> FakeReader:
         self.answering.wait(timeout=10)
-        return self.consumers.setdefault(channel, FakeConsumer())
+        return self.readers.setdefault(channel, FakeReader())
 
     def create_producer(self, channel: str) -> FakeProducer:
         self.answering.wait(timeout=10)
         if self.closed:
             raise RuntimeError("AlreadyClosed")
-        producer = FakeProducer(self.consumers.setdefault(channel, FakeConsumer()))
+        producer = FakeProducer(self.readers.setdefault(channel, FakeReader()))
         self.producers.append(producer)
         return producer
 
@@ -104,30 +103,28 @@ async def test_a_receiver_that_fails_ends_every_subscriber(
     ):
         await broadcast.publish("one", "before")
         assert await receive(one, 1) == ["before"]
-        client.consumers["one"].incoming.put(error)
+        client.readers["one"].incoming.put(error)
         for subscriber in (one, two):
             with pytest.raises(BroadcastDisconnected) as raised:
                 await within(subscriber.get())
             assert raised.value.__cause__ is error
     assert client.closed
-    assert all(consumer.closed for consumer in client.consumers.values())
+    assert all(reader.closed for reader in client.readers.values())
     assert len([r for r in caplog.records if r.levelno >= logging.WARNING]) == 1
     assert CONTENT not in caplog.text
 
 
-async def test_a_message_that_is_not_text_is_skipped_for_good(client: FakeClient) -> None:
+async def test_a_message_that_is_not_text_is_skipped(client: FakeClient) -> None:
     async with (
         Broadcast("pulsar://localhost") as broadcast,
         broadcast.subscribe("one") as subscriber,
     ):
-        client.consumers["one"].incoming.put(b"\xff")
+        client.readers["one"].incoming.put(b"\xff")
         await broadcast.publish("one", "text")
         assert await receive(subscriber, 1) == ["text"]
-    # An unacknowledged message would come again after every reconnect.
-    assert client.consumers["one"].acknowledged == 2
 
 
-async def test_leaving_a_channel_closes_its_consumer_quietly(
+async def test_leaving_a_channel_closes_its_reader_quietly(
     client: FakeClient, caplog: pytest.LogCaptureFixture
 ) -> None:
     async with (
@@ -136,7 +133,7 @@ async def test_leaving_a_channel_closes_its_consumer_quietly(
     ):
         async with broadcast.subscribe("one"):
             pass
-        assert client.consumers["one"].closed
+        assert client.readers["one"].closed
         await broadcast.publish("two", "still here")
         assert await receive(staying, 1) == ["still here"]
     assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
@@ -151,12 +148,12 @@ def test_an_event_loop_that_ends_without_a_disconnect_leaves_no_thread_waiting(
     async def run() -> None:
         await broadcast.connect()
         await subscription.__aenter__()
-        await broadcast.publish("one", "so that the consumer waits for the next one")
+        await broadcast.publish("one", "so that the reader waits for the next one")
         await asyncio.sleep(0.05)
 
     asyncio.run(run())
-    # Only this ends the receive() of its thread, which Python waits for when it exits.
-    assert client.consumers["one"].closed
+    # Only this ends the read_next() of its thread, which Python waits for when it exits.
+    assert client.readers["one"].closed
     asyncio.run(broadcast.disconnect())
     assert client.closed
     assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
@@ -281,7 +278,7 @@ async def test_a_producer_that_cannot_be_created_is_tried_again(
         assert await receive(subscriber, 1) == ["again"]
 
 
-async def test_a_cancelled_subscribe_closes_its_consumer(client: FakeClient) -> None:
+async def test_a_cancelled_subscribe_closes_its_reader(client: FakeClient) -> None:
     async def subscribe() -> None:
         async with broadcast.subscribe("one"):
             pass
@@ -295,8 +292,8 @@ async def test_a_cancelled_subscribe_closes_its_consumer(client: FakeClient) -> 
             await within(subscribing)
         client.answering.set()
         async with asyncio.timeout(5):
-            # A consumer left open takes its share of the messages of the channel.
-            while "one" not in client.consumers or not client.consumers["one"].closed:  # noqa: ASYNC110
+            # A reader left open would go on receiving.
+            while "one" not in client.readers or not client.readers["one"].closed:  # noqa: ASYNC110
                 await asyncio.sleep(0.01)
 
 
@@ -320,7 +317,7 @@ async def test_disconnect_lets_the_broker_answer_a_subscribe_in_progress(
     client.answering.set()
     await within(disconnecting)
     assert not closed_early
-    assert client.consumers["one"].closed
+    assert client.readers["one"].closed
     assert client.closed
     with pytest.raises(BroadcastDisconnected):
         await within(subscribing)
@@ -400,3 +397,31 @@ async def test_disconnect_ends_a_publish_that_waits_for_the_broker(client: FakeC
         await within(publishing[1])
     assert client.closed
     assert [producer.closed for producer in client.producers] == [True]
+
+
+# --- against a real broker -------------------------------------------------------------
+
+
+async def test_every_broadcast_gets_every_message() -> None:
+    channel = f"chatroom-{uuid4().hex}"
+    messages = [str(number) for number in range(20)]
+    async with (
+        Broadcast(PULSAR_URL) as one,
+        Broadcast(PULSAR_URL) as other,
+        one.subscribe(channel) as subscriber,
+        other.subscribe(channel) as other_subscriber,
+    ):
+        for message in messages:
+            await one.publish(channel, message)
+        assert await receive(subscriber, 20) == messages
+        assert await receive(other_subscriber, 20) == messages
+
+
+async def test_a_subscriber_gets_only_what_is_published_from_then_on() -> None:
+    channel = f"chatroom-{uuid4().hex}"
+    async with Broadcast(PULSAR_URL) as broadcast:
+        for message in ("first", "second"):
+            await broadcast.publish(channel, "nobody listens")
+            async with broadcast.subscribe(channel) as subscriber:
+                await broadcast.publish(channel, message)
+                assert await receive(subscriber, 1) == [message]
