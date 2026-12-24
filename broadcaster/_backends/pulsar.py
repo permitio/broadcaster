@@ -2,7 +2,7 @@ import asyncio
 import contextlib
 import logging
 import threading
-from collections.abc import Coroutine, Sequence
+from collections.abc import Callable, Coroutine, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from typing import Any, cast
@@ -30,10 +30,10 @@ def _port_of(url: ParseResult) -> int | None:
     raise ValueError("The port in the Pulsar URL is not valid")
 
 
-async def _close(resource: pulsar.Producer | pulsar.Reader | pulsar.Client) -> None:
+async def _close(close: Callable[[], None]) -> None:
     """Continue closing other resources even if the broker is unavailable."""
     try:
-        await asyncio.to_thread(resource.close)
+        await asyncio.to_thread(close)
     except Exception as exc:  # noqa: BLE001 - driver-specific exceptions during cleanup.
         logger.warning("Pulsar cleanup failed (%s)", type(exc).__name__)
 
@@ -53,7 +53,7 @@ async def _close_when_open(
 ) -> None:
     await _wait_for(opening)
     if not _failed(opening):
-        await _close(opening.result())
+        await _close(opening.result().close)
 
 
 def _open_reader(client: pulsar.Client, channel: str) -> pulsar.Reader:
@@ -153,17 +153,18 @@ class PulsarBackend(BroadcastBackend):
         client, self._client = self._client, None
         client_closed = self._client_closed
         producers, self._producers = self._producers, {}
-        for channel in tuple(self._receiver_tasks):
-            await self.unsubscribe(channel)
-        # The driver may never return from a call whose client closes meanwhile.
-        in_progress = self._closing.union(p for p in producers.values() if not p.done())
-        if in_progress:
-            await asyncio.wait(in_progress, timeout=CLOSE_GRACE_SECONDS)
+        receivers, self._receiver_tasks = self._receiver_tasks, {}
+        for receiver in receivers.values():
+            receiver.cancel()  # Closes its reader.
         for creating in producers.values():
-            if creating.done():
-                await _close_when_open(creating)
-        # Also ends what still waits for the broker.
-        await _close(client)
+            self._start_closing(_close_when_open(creating))
+        # The driver may never return from a call whose client closes meanwhile.
+        closing = {task for task in (*receivers.values(), *self._closing) if not task.done()}
+        if closing:
+            await asyncio.wait(closing, timeout=CLOSE_GRACE_SECONDS)
+        # A shutdown does not wait for the broker, and ends what still does.
+        answered = all(task.done() for task in closing)
+        await _close(client.close if answered else client.shutdown)
         client_closed.set()
         for creating in producers.values():
             creating.cancel()
@@ -268,4 +269,4 @@ class PulsarBackend(BroadcastBackend):
             # Ends the read_next() that a cancelled receiver leaves behind. Python would wait
             # for its thread before it exits. The receiver can be cancelled here too, and
             # disconnect() then waits for the closing.
-            await asyncio.shield(self._start_closing(_close(reader)))
+            await asyncio.shield(self._start_closing(_close(reader.close)))

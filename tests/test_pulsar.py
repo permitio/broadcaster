@@ -116,6 +116,9 @@ class FakeClient:
         self.closed = True
         self.answering.set()
 
+    def shutdown(self) -> None:
+        self.close()
+
 
 @pytest.fixture
 def client(monkeypatch: pytest.MonkeyPatch) -> FakeClient:
@@ -459,6 +462,29 @@ async def test_disconnect_does_not_wait_long_for_a_subscribe(client: FakeClient)
     assert client.closed
     with pytest.raises(BroadcastDisconnected):
         await within(subscribing)
+
+
+@pytest.mark.usefixtures("short_grace")
+async def test_disconnect_does_not_wait_for_each_reader_that_a_silent_broker_holds(
+    client: FakeClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def close(reader: FakeReader) -> None:
+        client.answering.wait(timeout=10)
+        reader.incoming.put(RuntimeError("AlreadyClosed"))
+
+    def wait_for_the_broker() -> None:
+        raise AssertionError("close() of the client waits for the broker")
+
+    monkeypatch.setattr(FakeReader, "close", close)
+    broadcast = Broadcast("pulsar://localhost")
+    await broadcast.connect()
+    async with broadcast.subscribe("one") as one, broadcast.subscribe("two") as two:
+        client.answering.clear()
+        monkeypatch.setattr(client, "shutdown", client.close)
+        monkeypatch.setattr(client, "close", wait_for_the_broker)
+        await within(broadcast.disconnect(), 1)
+        assert await receive(one, 0) == await receive(two, 0) == []
+    assert client.closed
 
 
 async def test_a_cancelled_first_publish_that_fails_does_not_fail_the_next(
