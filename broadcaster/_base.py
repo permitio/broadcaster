@@ -184,8 +184,14 @@ class Broadcast:
                 await asyncio.wait({connection.listener_task, *connection.updates})
             await self._backend.disconnect()
 
-        self._release_task = asyncio.create_task(release())
-        await asyncio.shield(self._release_task)
+        task = self._release_task = asyncio.create_task(release())
+        try:
+            # Unlike awaiting the task, this leaves it running when the caller is cancelled.
+            await asyncio.wait({task})
+        except asyncio.CancelledError:
+            task.add_done_callback(_log_abandoned_failure)
+            raise
+        task.result()
 
     async def _listener(self, connection: _Connection) -> None:
         error: Exception | None = None
@@ -330,9 +336,10 @@ async def _log_failure(action: str, cleanup: Awaitable[None]) -> None:
         logger.warning("Broadcast %s failed: %s", action, type(exc).__name__)
 
 
-def _log_abandoned_failure(update: asyncio.Task[None]) -> None:
-    if not update.cancelled() and (error := update.exception()) is not None:
-        logger.warning("A cancelled subscriber left a failure: %s", type(error).__name__)
+def _log_abandoned_failure(task: asyncio.Task[None]) -> None:
+    """Log what nobody awaits. asyncio would log the text of the driver and a traceback."""
+    if not task.cancelled() and (error := task.exception()) is not None:
+        logger.warning("A cancelled call left a failure: %s", type(error).__name__)
 
 
 class Subscriber:

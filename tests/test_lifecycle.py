@@ -1,6 +1,7 @@
 """How a Broadcast starts, ends and cleans up, on a backend the tests control."""
 
 import asyncio
+import gc
 import logging
 from collections.abc import Awaitable, Callable
 
@@ -289,6 +290,27 @@ async def test_a_cancelled_disconnect_still_releases_the_backend() -> None:
     backend.gate.set()
     await settle()
     assert backend.connections == 0
+
+
+async def test_a_cancelled_disconnect_that_fails_later_is_logged_by_its_type(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    broadcast, backend = make_broadcast()
+    await broadcast.connect()
+    backend.gate = asyncio.Event()
+    backend.disconnect_error = RuntimeError(ERROR_TEXT)
+    task = asyncio.create_task(broadcast.disconnect())
+    await settle()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await within(task)
+    backend.gate.set()
+    await settle()
+    del broadcast, task
+    gc.collect()  # asyncio logs an error that nobody retrieved when its task goes away.
+    assert [r.getMessage() for r in caplog.records] == [
+        "A cancelled call left a failure: RuntimeError"
+    ]
 
 
 async def test_connect_waits_for_a_cancelled_disconnect_to_finish() -> None:
