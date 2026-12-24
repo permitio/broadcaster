@@ -42,13 +42,15 @@ class BroadcastBackend(ABC):
     async def publish(self, channel: str, message: str) -> None:
         """Send a message to the channel."""
 
-    async def publish_many(self, channel: str, messages: "Sequence[str]") -> None:
-        """Send messages to the channel, in their order.
+    async def publish_some(self, channel: str, messages: "Sequence[str]") -> int:
+        """Send the first of the messages, in their order, and return how many were sent.
 
         A backend overrides this when its broker takes several messages in one round trip.
+        It gets 2 to 1,000 messages that can be encoded, of 1 MiB at most in all. It returns
+        at least 1, and raises only when no message is known to be sent.
         """
-        for message in messages:
-            await self.publish(channel, message)
+        await self.publish(channel, messages[0])
+        return 1
 
     @abstractmethod
     async def next_published(self) -> "Event | None":

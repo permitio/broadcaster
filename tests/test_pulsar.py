@@ -447,6 +447,33 @@ async def test_disconnect_ends_a_publish_that_is_never_answered(
     assert client.closed
 
 
+@pytest.mark.parametrize("refused_in_the_call", [True, False])
+async def test_the_messages_before_one_that_pulsar_refuses_are_counted(
+    client: FakeClient, monkeypatch: pytest.MonkeyPatch, *, refused_in_the_call: bool
+) -> None:
+    import pulsar  # noqa: PLC0415
+
+    sent: list[bytes] = []
+
+    def send_async(
+        _producer: FakeProducer, content: bytes, callback: Callable[[object, object], None]
+    ) -> None:
+        sent.append(content)
+        result = pulsar.Result.MessageTooBig if content == b"big" else pulsar.Result.Ok
+        if refused_in_the_call:
+            callback(result, None)
+        else:
+            threading.Timer(0.05, callback, (result, None)).start()
+
+    monkeypatch.setattr(FakeProducer, "send_async", send_async)
+    async with Broadcast("pulsar://localhost") as broadcast:
+        assert await within(broadcast.publish_some("one", ["1", "2", "big", "3"])) == 2
+        assert sent == [b"1", b"2", b"big"] + [b"3"] * (not refused_in_the_call)
+        with pytest.raises(pulsar.MessageTooBig):
+            await within(broadcast.publish_some("one", ["big", "3"]))
+    assert client.closed
+
+
 # --- against a real broker -------------------------------------------------------------
 
 

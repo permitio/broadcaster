@@ -21,8 +21,8 @@ See the [upgrade guide](MIGRATION.md) for what to check before you upgrade.
   nothing in `connect()` when connected and in `disconnect()` when not connected.
 - Raise `BroadcastDisconnected` from a `publish()` that fails after the connection was lost or
   disconnected, with the driver's error as its cause.
-- Add `publish_many()`, which sends several messages to a channel in order and in few
-  round trips. Custom backends inherit one that calls `publish()` for each message.
+- Add `publish_some()`, which sends the first of several messages to a channel in one go and
+  returns how many it sent. With a custom backend it sends one message for each call.
 - Raise a `ValueError` with a clear message for an invalid broadcast URL and for Kafka TLS files
   that cannot be used. Name the extra to install when a driver is missing.
 - Redis: replace `asyncio-redis` with `redis`. End subscribers when their connection is lost

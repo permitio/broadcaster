@@ -4,12 +4,12 @@ import os
 import random
 import re
 import ssl
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 from typing import Any, cast
 from urllib.parse import urlparse
 
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, TopicPartition
-from aiokafka.errors import KafkaTimeoutError, MessageSizeTooLargeError
+from aiokafka.errors import KafkaError, KafkaTimeoutError
 from aiokafka.helpers import create_ssl_context
 from aiokafka.producer.message_accumulator import BatchBuilder
 from aiokafka.record.default_records import DefaultRecordBatchBuilder
@@ -199,38 +199,44 @@ class KafkaBackend(BroadcastBackend):
         await self._producer.send_and_wait(channel, message.encode("utf8"))
 
     @override
-    async def publish_many(self, channel: str, messages: Sequence[str]) -> None:
+    async def publish_some(self, channel: str, messages: Sequence[str]) -> int:
         _check_topic_name(channel)
-        batches = list(self._batches(messages))
         # Kafka keeps the order within a partition. Without a choice here, each message gets a
         # random one, like the messages of publish(), out of those that have a leader.
         partitions = await self._producer.partitions_for(channel)
         available = self._producer.client.cluster.available_partitions_for_topic(channel)
         partition = random.choice(list(available or partitions))  # noqa: S311 - not a secret.
-        for batch in batches:
-            # Kafka takes or refuses a batch as a whole. Waiting for each one leaves no gap
-            # when one fails, and costs nothing: aiokafka sends a partition one at a time.
-            await (await self._producer.send_batch(batch, channel, partition=partition))
+        sent = 0
+        # Kafka takes or refuses a batch as a whole. Waiting for each one leaves no gap when
+        # one fails, and costs nothing: aiokafka sends a partition one at a time.
+        while count := (batch := self._first_batch(messages[sent:])).record_count():
+            try:
+                await (await self._producer.send_batch(batch, channel, partition=partition))
+            except KafkaError:
+                if sent:
+                    return sent
+                raise
+            sent += count
+        if not sent:
+            # Raises what the producer has against the first message.
+            await self.publish(channel, messages[0])
+            return 1
+        return sent
 
-    def _new_batch(self) -> BatchBuilder:
-        return cast("BatchBuilder", self._producer.create_batch())
-
-    def _batches(self, messages: Sequence[str]) -> Iterator[BatchBuilder]:
-        batch = self._new_batch()
-        for position, message in enumerate(messages):
+    def _first_batch(self, messages: Sequence[str]) -> BatchBuilder:
+        """Fill a batch with the first messages, up to one that is too large or does not fit."""
+        batch = cast("BatchBuilder", self._producer.create_batch())
+        for message in messages:
             value = message.encode("utf8")
             size = DefaultRecordBatchBuilder.estimate_size_in_bytes(None, value, [])
-            if size > MAX_REQUEST_SIZE:
-                raise MessageSizeTooLargeError(
-                    f"Message {position} takes {size} bytes, and at most {MAX_REQUEST_SIZE} fit"
-                )
-            if batch.append(timestamp=None, key=None, value=value) is None:
-                yield batch
-                batch = self._new_batch()
-                batch.append(timestamp=None, key=None, value=value)
+            if (
+                size > MAX_REQUEST_SIZE
+                or batch.append(timestamp=None, key=None, value=value) is None
+            ):
+                break
         # Closed, so that a publish() at the same time adds nothing to it.
         batch.close()
-        yield batch
+        return batch
 
     @override
     async def next_published(self) -> Event:

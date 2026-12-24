@@ -5,6 +5,7 @@ import contextlib
 import logging
 import re
 from contextlib import asynccontextmanager
+from itertools import islice
 from typing import TYPE_CHECKING, Any, Self
 from urllib.parse import urlparse
 
@@ -25,6 +26,25 @@ if TYPE_CHECKING:
     from broadcaster._backends.base import BroadcastBackend
 
 logger = logging.getLogger(__name__)
+
+# What publish_some() hands to a backend, so that one time limit is enough for it.
+MAX_BATCH_MESSAGES = 1000
+MAX_BATCH_BYTES = 1024 * 1024
+
+
+def _first_batch(messages: Sequence[str]) -> list[str]:
+    """Copy the first messages, up to one that is not text or that does not fit."""
+    batch: list[str] = []
+    size = 0
+    for message in islice(messages, MAX_BATCH_MESSAGES):
+        try:
+            size += len(message.encode())
+        except (AttributeError, UnicodeEncodeError):
+            break
+        if size > MAX_BATCH_BYTES:
+            break
+        batch.append(message)
+    return batch
 
 
 class Event:  # noqa: PLW1641 - mutable events intentionally have no hash.
@@ -291,34 +311,42 @@ class Broadcast:
         with self._publishing():
             await self._backend.publish(channel, message)
 
-    async def publish_many(self, channel: str, messages: Sequence[str]) -> None:
-        """Publish messages to a channel, in their order and with few round trips.
+    async def publish_some(self, channel: str, messages: Sequence[str]) -> int:
+        """Publish the first of the messages in one go, and return how many were sent.
 
-        Each message arrives as an event of its own, as if publish() had sent it. An empty
-        sequence does nothing.
+        Like ``socket.send()``, this may send fewer than all. Call it again with the rest.
+        The messages arrive in their order, each as an event of its own.
 
-        A message that cannot be encoded, or that is too long for PostgreSQL or Kafka, is
-        refused before any is sent. When this raises for another reason or is cancelled, the
-        broker may have none, some or all of the messages. With PostgreSQL and Kafka these are
-        the first ones, without a gap.
+        When this raises or is cancelled, no message is known to be sent, but some may have
+        been, as with publish(). A message that the broker cannot take is left out together
+        with all that follow it, and raises once it is the first.
+
+        Where a subclass overrides publish(), this sends one message through it.
 
         Args:
             channel: The name of the channel, which is a topic in Kafka and Pulsar.
             messages: The texts to send.
 
+        Returns:
+            The number of messages sent, counted from the first. It is 0 only when there
+            are no messages.
+
         Raises:
             TypeError: ``messages`` is one text, not a sequence of them.
-            BroadcastDisconnected: As publish() does. The errors of the broker's driver
-                are those of publish() too.
+            BroadcastDisconnected: As publish() does.
+            Exception: The error of the broker's driver, as from publish().
         """
         if isinstance(messages, str):
-            raise TypeError("publish_many() takes a sequence of messages: use publish() for one")
-        # A copy, because the caller may go on filling its own list meanwhile.
-        messages = list(messages)
+            raise TypeError("publish_some() takes a sequence of messages: use publish() for one")
         if not messages:
-            return
+            return 0
+        batch = _first_batch(messages)
+        overridden = getattr(self.publish, "__func__", None) is not Broadcast.publish
+        if overridden or len(batch) < 2:  # noqa: PLR2004 - one message is no batch.
+            await self.publish(channel, messages[0])
+            return 1
         with self._publishing():
-            await self._backend.publish_many(channel, messages)
+            return await self._backend.publish_some(channel, batch)
 
     @contextlib.contextmanager
     def _publishing(self) -> Generator[None]:

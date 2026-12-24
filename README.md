@@ -205,32 +205,38 @@ for it yet.
 
 ## Publish several messages at once
 
-`publish_many()` sends a sequence of messages to one channel. They arrive in that order, each
-as an event of its own. It takes few round trips, where a loop of `publish()` takes one for
-each message.
+`publish_some()` sends the first messages of a sequence to one channel in one go, and returns
+how many it sent. Like `socket.send()`, it may send fewer than all, so call it again with the
+rest.
 
 ```python
-await bus.publish_many("orders", ["Order 42 packed", "Order 42 shipped"])
+messages = ["Order 42 packed", "Order 42 shipped"]
+while messages:
+    sent = await bus.publish_some("orders", messages)
+    messages = messages[sent:]
 ```
 
-It raises the errors of `publish()`. A message that cannot be encoded, or that is too long for
-PostgreSQL or Kafka, is refused before any is sent. After any other error, or when the call is
-cancelled, some of the messages may have been sent. Sending all of them again can deliver
-those twice.
+The messages arrive in their order, each as an event of its own. A call sends at most 1,000
+messages and 1 MiB. A message that the broker cannot take ends a call before it. Once it is the
+first one, `publish_some()` raises the error that `publish()` raises for it.
 
-| Backend | One round trip carries | After an error |
-| --- | --- | --- |
-| Redis | Up to 1,000 messages or 1 MiB | A message that Redis refuses does not stop those sent with it |
-| PostgreSQL | Up to 1,000 different messages | The first messages were sent, without a gap |
-| Kafka | A batch of 16 KiB | The first messages were sent, without a gap |
-| Pulsar | Up to 1,000 messages | Messages after the one that failed may have been sent |
+An error means that no message is known to be sent. After a lost connection, a timeout or a
+cancelled call, some may have been sent, and sending them again can deliver them twice.
 
-- PostgreSQL delivers equal messages of one transaction only once, so a message that repeats
-  starts another round trip.
-- Kafka keeps the order within a partition. One call uses one partition, which is chosen at
-  random for each call. The order between calls holds only in a topic with one partition.
-  Many small calls at the same time are slower than `publish()`, whose messages share batches.
-- The time limits of Redis and PostgreSQL apply to each round trip.
+| Backend | One call |
+| --- | --- |
+| Redis | One pipeline. If Redis refuses a message, it can still deliver those after it |
+| PostgreSQL | One statement, which ends before a message that repeats an earlier one |
+| Kafka | Batches of 16 KiB, one after another |
+| Pulsar | Sends all before it waits for the answers |
+| Your own backend | One message, unless it has a `publish_some()` |
+
+A subclass of `Broadcast` that overrides `publish()` gets every message through it, one for
+each call.
+
+Kafka keeps the order within a partition. Each call uses one partition, chosen at random, so
+the order between calls holds only in a topic with one partition. Many small calls at the same
+time are slower than `publish()`, whose messages share batches.
 
 ## Handle an interrupted subscription
 

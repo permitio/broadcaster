@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Sequence
 
 from broadcaster._backends.base import BroadcastBackend, override
 from broadcaster._base import Event
@@ -30,6 +31,12 @@ class MemoryBackend(BroadcastBackend):
     async def publish(self, channel: str, message: str) -> None:
         if channel in self._subscribed:
             await self._published.put(Event(channel=channel, message=message))
+
+    @override
+    async def publish_some(self, channel: str, messages: Sequence[str]) -> int:
+        for message in messages:
+            await self.publish(channel, message)
+        return len(messages)
 
     @override
     async def next_published(self) -> Event:

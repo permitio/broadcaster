@@ -4,6 +4,7 @@ import logging
 import threading
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from typing import Any
 from urllib.parse import ParseResult, urlparse
 
@@ -16,8 +17,6 @@ logger = logging.getLogger(__name__)
 
 # How long disconnect() waits for the broker to answer the calls in progress.
 CLOSE_GRACE_SECONDS = 2.0
-# Messages that are sent before their answers are waited for.
-MAX_UNANSWERED = 1000
 # How often a send that waits for its answer looks whether the client is closed.
 CLOSED_POLL_SECONDS = 0.1
 
@@ -55,34 +54,41 @@ async def _close_when_open(
         await _close(opening.result())
 
 
-def _send_all(
+def _send_some(
     producer: pulsar.Producer, contents: Sequence[bytes], closed: threading.Event
-) -> None:
-    """Send in order without waiting for each answer, and raise the first failure."""
-    answers = threading.Semaphore(0)
-    failures: list[pulsar.Result] = []
+) -> int:
+    """Send in order without waiting for each answer.
 
-    def on_answer(result: pulsar.Result, _message_id: object) -> None:
-        if result != pulsar.Result.Ok:
-            failures.append(result)
+    Returns how many the broker took before the first that failed, or raises when it is none.
+    """
+    answers = threading.Semaphore(0)
+    results: list[pulsar.Result | None] = [None] * len(contents)
+
+    def on_answer(position: int, result: pulsar.Result, _message_id: object) -> None:
+        results[position] = result
         answers.release()
 
-    sent = 0
-    for content in contents:
-        producer.send_async(content, on_answer)
-        sent += 1
+    unanswered = 0
+    for position, content in enumerate(contents):
+        producer.send_async(content, partial(on_answer, position))
+        unanswered += 1
         # The client refuses a message that is too big before the call returns.
-        if failures:
+        if results[position] not in (None, pulsar.Result.Ok):
             break
-    for _ in range(sent):
-        # A client that is closed meanwhile may never answer. Its send() would wait forever.
-        while not answers.acquire(timeout=CLOSED_POLL_SECONDS):
-            if closed.is_set():
-                raise pulsar.AlreadyClosed("Pulsar error: AlreadyClosed")
-    if failures:
-        name = failures[0].name
-        error = getattr(pulsar.exceptions, name, pulsar.PulsarException)
-        raise error(f"Pulsar error: {name}")
+    while unanswered:
+        if answers.acquire(timeout=CLOSED_POLL_SECONDS):
+            unanswered -= 1
+        elif closed.is_set():
+            # A client that is closed meanwhile may never answer. Its send() would wait forever.
+            break
+    for sent, result in enumerate(results):
+        if result != pulsar.Result.Ok:
+            if sent:
+                return sent
+            name = result.name if result else "AlreadyClosed"
+            error = getattr(pulsar.exceptions, name, pulsar.PulsarException)
+            raise error(f"Pulsar error: {name}")
+    return len(contents)
 
 
 class PulsarBackend(BroadcastBackend):
@@ -173,10 +179,10 @@ class PulsarBackend(BroadcastBackend):
         await self._send(channel, [str(message).encode()])
 
     @override
-    async def publish_many(self, channel: str, messages: Sequence[str]) -> None:
-        await self._send(channel, [message.encode() for message in messages])
+    async def publish_some(self, channel: str, messages: Sequence[str]) -> int:
+        return await self._send(channel, [message.encode() for message in messages])
 
-    async def _send(self, channel: str, contents: Sequence[bytes]) -> None:
+    async def _send(self, channel: str, contents: Sequence[bytes]) -> int:
         if self._client is None:
             raise RuntimeError("Not connected to Pulsar broker")
         client_closed = self._client_closed
@@ -192,9 +198,7 @@ class PulsarBackend(BroadcastBackend):
         if creating.cancelled():
             raise RuntimeError("Not connected to Pulsar broker")
         try:
-            for start in range(0, len(contents), MAX_UNANSWERED):
-                part = contents[start : start + MAX_UNANSWERED]
-                await asyncio.to_thread(_send_all, creating.result(), part, client_closed)
+            return await asyncio.to_thread(_send_some, creating.result(), contents, client_closed)
         except Exception:
             # Another publish that failed on this producer may have replaced it already.
             if self._producers.get(channel) is creating:
