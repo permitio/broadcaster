@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import pytest
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
+from aiokafka.client import AIOKafkaClient
 from aiokafka.errors import KafkaError
 
 from broadcaster import Broadcast
@@ -76,6 +77,29 @@ async def test_other_channels_coming_and_going_lose_and_repeat_nothing(
         await publishing
         assert await receive(subscriber, count) == [str(number) for number in range(count)]
         await assert_nothing_arrives(subscriber)
+
+
+async def test_leaving_a_channel_during_an_outage_keeps_the_others(
+    topics: tuple[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def no_broker_answers(*_: object) -> bool:
+        return False
+
+    one, two = topics
+    async with (
+        Broadcast(KAFKA_URL) as broadcast,
+        Broadcast(KAFKA_URL) as publisher,
+        broadcast.subscribe(one) as staying,
+    ):
+        await publisher.publish(one, "before")
+        assert await receive(staying, 1) == ["before"]
+        with monkeypatch.context() as outage:
+            async with broadcast.subscribe(two):
+                outage.setattr(AIOKafkaClient, "_metadata_update", no_broker_answers)
+            await publisher.publish(one, "during")
+        await publisher.publish(one, "after")
+        assert await receive(staying, 2) == ["during", "after"]
+        await assert_nothing_arrives(staying)
 
 
 async def test_no_message_arrives_from_a_channel_that_was_left(topics: tuple[str, str]) -> None:

@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 SUBSCRIBE_TIMEOUT_SECONDS = 40.0
 ASSIGNMENT_POLL_SECONDS = 0.01
 ASSIGNMENT_POLLS = 100
+QUIET_SECONDS_BEFORE_CHECK = 1.0
 
 TOPIC_NAME = re.compile(r"(?!\.{1,2}\Z)[a-zA-Z0-9._-]{1,249}")
 
@@ -78,6 +79,7 @@ class KafkaBackend(BroadcastBackend):
         self._channels.clear()
         self._next_offsets.clear()
         self._resume.clear()
+        self._updating = asyncio.Lock()
         self._producer = AIOKafkaProducer(
             bootstrap_servers=self._servers,
             security_protocol=self._security_protocol,
@@ -125,7 +127,7 @@ class KafkaBackend(BroadcastBackend):
         await self._producer.partitions_for(channel)
         self._channels.add(channel)
         try:
-            async with asyncio.timeout(SUBSCRIBE_TIMEOUT_SECONDS):
+            async with asyncio.timeout(SUBSCRIBE_TIMEOUT_SECONDS), self._updating:
                 await self._start_reading(channel)
         except TimeoutError:
             self._forget(channel)
@@ -140,10 +142,11 @@ class KafkaBackend(BroadcastBackend):
     @override
     async def unsubscribe(self, channel: str) -> None:
         self._forget(channel)
-        if self._channels:
-            await self._update_subscription()
-        else:
-            self._consumer.unsubscribe()
+        async with self._updating:
+            if self._channels:
+                await self._update_subscription()
+            else:
+                self._consumer.unsubscribe()
 
     def _forget(self, channel: str) -> None:
         self._channels.discard(channel)
@@ -174,10 +177,26 @@ class KafkaBackend(BroadcastBackend):
             if self._consumer.assignment():
                 break
             await asyncio.sleep(ASSIGNMENT_POLL_SECONDS)
+        return self._go_back()
+
+    def _go_back(self) -> set[TopicPartition]:
+        """Resume the partitions that the consumer has again, and return all it has."""
         assigned: set[TopicPartition] = set(self._consumer.assignment())
         for partition in assigned & set(self._resume):
             self._consumer.seek(partition, self._resume.pop(partition))
         return assigned
+
+    async def _check_assignment(self) -> None:
+        """Subscribe again when a channel has no partitions.
+
+        aiokafka asks the brokers for them once. If they do not answer, because of an
+        outage while the channels change, it asks again only after minutes.
+        """
+        if self._updating.locked():
+            return
+        async with self._updating:
+            if self._channels - {partition.topic for partition in self._go_back()}:
+                await self._update_subscription()
 
     @override
     async def publish(self, channel: str, message: str) -> None:
@@ -187,13 +206,17 @@ class KafkaBackend(BroadcastBackend):
     @override
     async def next_published(self) -> Event:
         while True:
-            message = await self._consumer.getone()
+            try:
+                async with asyncio.timeout(QUIET_SECONDS_BEFORE_CHECK):
+                    message = await self._consumer.getone()
+            except TimeoutError:
+                await self._check_assignment()
+                continue
             partition = TopicPartition(message.topic, message.partition)
             if partition in self._resume:
                 # Read after a new subscription moved the consumer: this message comes
                 # again, after the ones that were skipped.
-                if partition in self._consumer.assignment():
-                    self._consumer.seek(partition, self._resume.pop(partition))
+                self._go_back()
                 continue
             if message.topic not in self._channels:
                 continue
