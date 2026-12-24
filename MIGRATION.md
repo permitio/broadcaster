@@ -18,9 +18,19 @@ lockfile. Keep `redis://` for local plaintext connections. For TLS use `rediss:/
 trusted certificate matching the hostname. Percent-encode usernames and passwords
 separately before inserting them into a connection URL.
 
-Check that Redis accepts every part of your URL. The username must be one that Redis knows,
-the database must exist, and `rediss://` needs a port that speaks TLS. Version 0.2.7 sent the password as written in the URL. It is now
-percent-decoded, so write a `%` in the password as `%25`.
+Check that Redis accepts every part of your URL.
+
+- The username must be one that Redis knows. Leave it out for the default user.
+- The password was sent as written in the URL. It is now percent-decoded, so write a `%` in
+  it as `%25`. Leave the password out for a Redis that has none.
+- The path is the database number, and that database must exist.
+- `rediss://` needs a port that speaks TLS, and checks the certificate. Use `redis://` for a
+  port without TLS.
+- Anything else, such as an unknown query option, raises `ValueError`.
+
+`connect()` raises an error when it cannot reach Redis. Version 0.2.7 kept trying until Redis
+answered, so an application that may start before Redis now has to try again itself. Errors
+from Redis are those of `redis.exceptions`, no longer of `asyncio_redis.exceptions`.
 
 Treat the end of a Redis subscription as a possible delivery gap. After a disconnect,
 exit the existing connection context, connect again, resubscribe and refresh your state.
@@ -50,8 +60,12 @@ connecting and subscribing again, as in
 [the README example](README.md#handle-an-interrupted-subscription). `BroadcastDisconnected`
 is a `ConnectionError`, so an `except OSError` handles it.
 
-Calling `connect()` on a connected `Broadcast` and `disconnect()` on one that is not connected
-do nothing.
+`disconnect()` now ends the subscribers that still wait, and does not raise the error that
+ended them earlier. Calling `connect()` on a connected `Broadcast` and `disconnect()` on one
+that is not connected do nothing.
+
+Call `connect()` first. Before it, `subscribe()` and `publish()` raise `BroadcastDisconnected`
+with every backend. With `memory://`, version 0.2.7 accepted a `subscribe()` before it.
 
 ## M06 · Kafka credentials
 

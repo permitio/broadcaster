@@ -14,7 +14,8 @@ See the [upgrade guide](MIGRATION.md) for what to check before you upgrade.
 - Raise a `ValueError` with a clear message for an invalid broadcast URL.
 - Redis: replace `asyncio-redis` with `redis`. End subscribers when their connection is lost
   or the server goes silent, publish on a connection of its own, and accept a username, a
-  database number and TLS options in the URL.
+  database number and TLS options in the URL. Raise from `connect()` when Redis cannot be
+  reached, instead of trying until it can.
 - PostgreSQL: keep one pool per event loop and open it with 2 connections instead of 10. Run
   one operation at a time on a connection. Wait at most 10 seconds for a connection to be
   released. Replace idle connections after one is lost. Limit how long unacknowledged data
