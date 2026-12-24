@@ -113,8 +113,9 @@ every subscriber ends. TCP keepalive (30 seconds idle, 10 between probes, 3 prob
 Publishing uses a connection of its own. A `publish()` that finds this connection dead opens
 a new one and sends the message again. If the connection breaks after Redis received a
 message but before it replied, the message is delivered twice. Publishes at the same time do
-not wait for each other's replies. A `publish()` that takes longer than 10 seconds raises `redis.exceptions.TimeoutError`. A message that is not UTF-8
-text is skipped, with a warning in the log.
+not wait for each other's replies. A `publish()` that takes longer than 10 seconds raises
+`redis.exceptions.TimeoutError`. A message that is not UTF-8 text is skipped, with a warning
+in the log.
 
 `CLIENT LIST` shows both connections with a `lib-name` such as
 `redis-py(permit-broadcaster_v0.3.0)`. A server that refuses `CLIENT SETINFO` works without it.
@@ -189,22 +190,24 @@ Keep the logger `aiokafka` at `INFO` or higher in production. `DEBUG` is for dev
 
 ### Pulsar
 
-A channel is a Pulsar topic. Each `Broadcast` reads it with a reader of its own, from the
-messages published after `subscribe()` on, and leaves no subscription on the broker. Messages
-of a partitioned topic are in order within a partition only. After a lost connection, a
-message can be missing or arrive twice.
+A channel is a Pulsar topic. Each `Broadcast` has a reader of its own for it, which starts at
+the first message published after `subscribe()` returned and leaves no subscription on the
+broker. Messages of a partitioned topic are in order within a partition only. After a lost
+connection, messages can be missing or arrive twice.
 
 The backend connects without TLS or authentication, and uses only the host and port of the
 URL. Credentials, a query or a fragment in it raise `ValueError`. `connect()` does not contact
-the broker. The first `subscribe()` or `publish()` does, and fails after 30 seconds if there is
-no answer.
+the broker. The first `subscribe()` or `publish()` does, and fails within 30 seconds if there
+is no answer.
 
 The `pulsar` extra cannot be installed on Python 3.15, because `pulsar-client` has no build
 for it yet.
 
 ## Handle an interrupted subscription
 
-The Kafka and Pulsar clients reconnect by themselves, and subscribers wait until they do.
+The Kafka and Pulsar clients reconnect by themselves, and subscribers wait until they do. With
+Pulsar, messages from the time in between can be missing, and no error tells you.
+
 Redis and PostgreSQL subscriptions end when their connection is lost. Whenever a `Broadcast`
 stops receiving events, every subscriber gets its queued events first and then ends.
 
