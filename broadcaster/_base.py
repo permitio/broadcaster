@@ -208,7 +208,7 @@ class Broadcast:
 
     def _connected(self) -> _Connection:
         if self._connection is None:
-            raise BroadcastDisconnected("The broadcast is not connected")
+            raise BroadcastDisconnected("The broadcast is not connected: call connect() first")
         return self._connection
 
     async def publish(self, channel: str, message: str) -> None:
@@ -368,5 +368,5 @@ class Subscriber:
         # Left in the queue, so that every other get() ends too.
         self._queue.put_nowait(item)
         if item is None:
-            raise Unsubscribed
-        raise BroadcastDisconnected("The broadcast backend failed") from item
+            raise Unsubscribed("The subscription has ended")
+        raise BroadcastDisconnected("The broadcast backend failed; connect again") from item

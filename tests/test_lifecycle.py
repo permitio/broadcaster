@@ -401,9 +401,9 @@ async def test_connect_reconnects_once_the_listener_ended(end: Exception | None)
 
 async def test_using_a_broadcast_that_is_not_connected() -> None:
     broadcast, _ = make_broadcast()
-    with pytest.raises(BroadcastDisconnected, match="not connected"):
+    with pytest.raises(BroadcastDisconnected, match="call connect"):
         await broadcast.publish("a", "1")
-    with pytest.raises(BroadcastDisconnected, match="not connected"):
+    with pytest.raises(BroadcastDisconnected, match="call connect"):
         async with broadcast.subscribe("a"):
             pass
 
