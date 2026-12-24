@@ -83,7 +83,11 @@ base classes. Those of Redis are in `redis.exceptions`, no longer in `asyncio_re
   receiving. When a `publish()` fails because the connection was lost or disconnected, the
   driver's error is the `__cause__`.
 - With Redis and PostgreSQL, `subscribe()` and `publish()` give up after 10 seconds without an
-  answer. They raise `redis.exceptions.TimeoutError` and `TimeoutError`.
+  answer. They raise `redis.exceptions.TimeoutError` and `TimeoutError`. A message whose
+  `publish()` timed out may still have been sent.
+- With PostgreSQL, a connected `Broadcast` sends `SELECT 1` after 15 seconds without a message, so
+  expect up to 4 a minute for each in the statistics of the server. If there is no answer within
+  10 seconds, its subscribers end with `BroadcastDisconnected`.
 - With Redis, a `publish()` whose open connection breaks before Redis answers sends the message
   again on a new one. A subscriber can then get it twice, so make handling a message twice
   harmless.
