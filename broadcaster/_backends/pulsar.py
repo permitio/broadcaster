@@ -54,9 +54,8 @@ class PulsarBackend(BroadcastBackend):
 
     def __init__(self, url: str, max_queue_size: int = 1000) -> None:
         parsed_url = urlparse(url)
-        if "@" in parsed_url.path + parsed_url.query + parsed_url.fragment:
-            # What looks like the host is the user name.
-            raise ValueError("The Pulsar URL is not valid: it has an '@' after its host")
+        if "@" in url or parsed_url.query or parsed_url.fragment:
+            raise ValueError("The Pulsar URL is not valid: it can only have a host and a port")
         host = parsed_url.hostname or "localhost"
         self._service_url = f"pulsar://{host}:{_port_of(parsed_url) or 6650}"
         self._max_queue_size = max_queue_size

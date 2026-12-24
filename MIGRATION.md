@@ -44,6 +44,8 @@ For the other backends, check these.
   `BROADCASTER_PG_MAX_POOL_SIZE` must be a positive integer.
 - Kafka: set `KAFKA_PLAIN_USERNAME` and `KAFKA_PLAIN_PASSWORD`. A URL with credentials is refused.
   With `SSL` or `SASL_SSL`, the files that the `KAFKA_SSL_` variables name must be readable.
+- Pulsar: use only a host and a port. The backend connects without authentication and refuses a
+  URL that asks for more.
 
 ## M03 · Connecting
 

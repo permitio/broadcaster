@@ -24,7 +24,10 @@ needs_pulsar = [pytest.mark.integration, pytest.mark.pulsar]
         "postgres://alice:hunter2@one:5432,two:port/db",
         pytest.param("pulsar://alice:hunter/2@localhost", marks=needs_pulsar),
         pytest.param("pulsar://alice:12/hunter@localhost", marks=needs_pulsar),
-        pytest.param("pulsar://alice:hunter2@localhost:99999", marks=needs_pulsar),
+        pytest.param("pulsar://alice:hunter2@localhost", marks=needs_pulsar),
+        pytest.param("pulsar://localhost?token=hunter2", marks=needs_pulsar),
+        pytest.param("pulsar://localhost#hunter2", marks=needs_pulsar),
+        pytest.param("pulsar://localhost:99999", marks=needs_pulsar),
     ],
 )
 def test_an_invalid_url_is_refused_without_repeating_it(url: str) -> None:
@@ -54,6 +57,7 @@ def test_credentials_in_a_kafka_url_are_refused(password: str) -> None:
         "postgres://[::1]:5432/db",
         "postgres://%2Ftmp%2Fsockets:5432/db",
         "kafka://one:9092,two:9092/",
+        pytest.param("pulsar://localhost:6650/", marks=needs_pulsar),
     ],
 )
 def test_an_unusual_but_valid_url_is_accepted(url: str) -> None:

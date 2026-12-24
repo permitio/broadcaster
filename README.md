@@ -193,8 +193,9 @@ of a partitioned topic are in order within a partition only. After a lost connec
 message can be missing or arrive twice.
 
 The backend connects without TLS or authentication, and uses only the host and port of the
-URL. `connect()` does not contact the broker. The first `subscribe()` or `publish()` does,
-and fails after 30 seconds if there is no answer.
+URL. Credentials, a query or a fragment in it raise `ValueError`. `connect()` does not contact
+the broker. The first `subscribe()` or `publish()` does, and fails after 30 seconds if there is
+no answer.
 
 The `pulsar` extra cannot be installed on Python 3.15, because `pulsar-client` has no build
 for it yet.
