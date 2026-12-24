@@ -42,11 +42,11 @@ See the [upgrade guide](MIGRATION.md) for what to check before you upgrade.
   in the URL and channels that are not valid topic names.
 - Kafka, Pulsar and Redis: skip messages that are not UTF-8 text.
 - Pulsar: deliver every message to every `Broadcast` that subscribes to its channel, not to one
-  of them. End subscribers when a receiver fails. Start each connection with an empty queue.
-  Receive each channel in a thread of its own, so that many channels do not block the
-  application. Close the reader of a cancelled `subscribe()`. Let the process exit when
-  its event loop ended without a `disconnect()`, and end a `publish()` that the driver
-  leaves without an answer on `disconnect()`.
+  of them, also those published while its connection was lost. End subscribers when a receiver
+  fails. Start each connection with an empty queue. Receive each channel in a thread of its
+  own, so that many channels do not block the application. Close the reader of a cancelled
+  `subscribe()`. Let the process exit when its event loop ended without a `disconnect()`, and
+  end a `publish()` that the driver leaves without an answer on `disconnect()`.
 - Type subscribers as async iterators of `Event`, and export `Subscriber` and
   `Unsubscribed`.
 - Annotate the message of `publish()` as `str`. Only type checkers notice.

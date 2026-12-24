@@ -4,9 +4,13 @@ import asyncio
 import logging
 import os
 import queue
+import socket
+import stat
 import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import pytest
@@ -29,6 +33,9 @@ class FakeMessage:
     def data(self) -> bytes:
         return self._content
 
+    def message_id(self) -> str:
+        return f"id of {self._content.decode()}"
+
 
 class FakeReader:
     """Like Pulsar's: read_next() blocks its thread, and raises once the reader is closed."""
@@ -37,8 +44,11 @@ class FakeReader:
         self.incoming: queue.Queue[bytes | Exception] = queue.Queue()
         self.closed = False
 
-    def read_next(self) -> FakeMessage:
-        item = self.incoming.get(timeout=10)
+    def has_message_available(self) -> bool:
+        return not self.incoming.empty()
+
+    def read_next(self, timeout_millis: int = 10_000) -> FakeMessage:
+        item = self.incoming.get(timeout=timeout_millis / 1000)
         if isinstance(item, Exception):
             raise item
         return FakeMessage(item)
@@ -46,20 +56,6 @@ class FakeReader:
     def close(self) -> None:
         self.closed = True
         self.incoming.put(RuntimeError("AlreadyClosed"))
-
-
-class FakeConsumer:
-    def __init__(self, last_message_id: object) -> None:
-        self._last_message_id = last_message_id
-        self.unsubscribed = False
-
-    def get_last_message_id(self) -> object:
-        if isinstance(self._last_message_id, Exception):
-            raise self._last_message_id
-        return self._last_message_id
-
-    def unsubscribe(self) -> None:
-        self.unsubscribed = True
 
 
 class FakeProducer:
@@ -80,22 +76,32 @@ class FakeProducer:
 class FakeClient:
     def __init__(self) -> None:
         self.readers: dict[str, FakeReader] = {}
+        # What a reader that starts at the last message of a topic receives.
+        self.last_messages: list[bytes | Exception] = []
+        self.lookups: list[FakeReader] = []
+        self.starts: list[object] = []
+        self.partitions = 0
         self.producers: list[FakeProducer] = []
-        self.consumers: list[FakeConsumer] = []
-        self.last_message_id: object = "last message"
-        self.reads_after: list[object] = []
         self.closed = False
         # The broker answers while this is set.
         self.answering = threading.Event()
         self.answering.set()
 
-    def subscribe(self, _channel: str, _name: str, **_options: object) -> FakeConsumer:
+    def get_topic_partitions(self, channel: str) -> list[str]:
         self.answering.wait(timeout=10)
-        self.consumers.append(FakeConsumer(self.last_message_id))
-        return self.consumers[-1]
+        topic = f"persistent://public/default/{channel}"
+        return [f"{topic}-partition-{number}" for number in range(self.partitions)] or [topic]
 
-    def create_reader(self, channel: str, start: object) -> FakeReader:
-        self.reads_after.append(start)
+    def create_reader(
+        self, channel: str, start: object, *, start_message_id_inclusive: bool = False
+    ) -> FakeReader:
+        self.answering.wait(timeout=10)
+        if start_message_id_inclusive:
+            self.lookups.append(FakeReader())
+            for message in self.last_messages:
+                self.lookups[-1].incoming.put(message)
+            return self.lookups[-1]
+        self.starts.append(start)
         return self.readers.setdefault(channel, FakeReader())
 
     def create_producer(self, channel: str, **_options: object) -> FakeProducer:
@@ -168,27 +174,40 @@ async def test_a_message_that_is_not_text_is_skipped(client: FakeClient) -> None
 
 async def test_a_reader_starts_after_the_last_message_of_its_topic(client: FakeClient) -> None:
     # A reader at "latest" that reconnects before its first message skips what came meanwhile.
+    client.last_messages = [b"last"]
     async with Broadcast("pulsar://localhost") as broadcast, broadcast.subscribe("one"):
-        assert client.reads_after == ["last message"]
-        assert [consumer.unsubscribed for consumer in client.consumers] == [True]
+        assert client.starts == ["id of last"]
+        assert [reader.closed for reader in client.lookups] == [True]
 
 
 async def test_a_reader_of_a_partitioned_topic_starts_at_latest(client: FakeClient) -> None:
     import pulsar  # noqa: PLC0415
 
-    client.last_message_id = pulsar.OperationNotSupported()
+    client.partitions = 2
     async with Broadcast("pulsar://localhost") as broadcast, broadcast.subscribe("one"):
-        assert client.reads_after == [pulsar.MessageId.latest]
-        assert [consumer.unsubscribed for consumer in client.consumers] == [True]
+        assert client.starts == [pulsar.MessageId.latest]
+        assert not client.lookups
 
 
-async def test_a_failed_subscribe_leaves_no_subscription(client: FakeClient) -> None:
-    client.last_message_id = RuntimeError("no answer")
+async def test_a_topic_whose_last_message_does_not_arrive_is_read_from_its_end(
+    client: FakeClient,
+) -> None:
+    import pulsar  # noqa: PLC0415
+
+    client.last_messages = [pulsar.Timeout("Pulsar error: TimeOut")]
+    async with Broadcast("pulsar://localhost") as broadcast, broadcast.subscribe("one"):
+        assert client.starts == [pulsar.MessageId.latest]
+        assert [reader.closed for reader in client.lookups] == [True]
+
+
+async def test_a_failed_subscribe_closes_what_it_opened(client: FakeClient) -> None:
+    client.last_messages = [RuntimeError("Disconnected")]
     async with Broadcast("pulsar://localhost") as broadcast:
-        with pytest.raises(RuntimeError, match="no answer"):
+        with pytest.raises(RuntimeError, match="Disconnected"):
             async with broadcast.subscribe("one"):
                 pass
-    assert [consumer.unsubscribed for consumer in client.consumers] == [True]
+    assert not client.readers
+    assert [reader.closed for reader in client.lookups] == [True]
 
 
 async def test_leaving_a_channel_closes_its_reader_quietly(
@@ -547,3 +566,56 @@ async def test_a_subscriber_gets_only_what_is_published_from_then_on() -> None:
             async with broadcast.subscribe(channel) as subscriber:
                 await broadcast.publish(channel, message)
                 assert await receive(subscriber, 1) == [message]
+
+
+def _connections_to_pulsar() -> set[int]:
+    """The file descriptors of this process that are connected to the broker."""
+    port = urlsplit(PULSAR_URL).port or 6650
+    connected = set()
+    for descriptor in [int(entry.name) for entry in Path("/dev/fd").iterdir()]:
+        try:
+            if not stat.S_ISSOCK(os.fstat(descriptor).st_mode):
+                continue
+            with socket.socket(fileno=os.dup(descriptor)) as sock:
+                if sock.family != socket.AF_UNIX and sock.getpeername()[1] == port:
+                    connected.add(descriptor)
+        except OSError:  # closed meanwhile, or not connected
+            continue
+    return connected
+
+
+def _cut(connections: set[int]) -> None:
+    for connection in connections:
+        with socket.socket(fileno=os.dup(connection)) as sock:
+            sock.shutdown(socket.SHUT_RDWR)
+
+
+@pytest.mark.parametrize("older", [0, 2])
+async def test_a_connection_lost_before_the_first_message_loses_nothing(older: int) -> None:
+    channel = f"chatroom-{uuid4().hex}"
+    messages = [str(number) for number in range(20)]
+    async with Broadcast(PULSAR_URL) as publisher:
+        for _ in range(older):
+            await publisher.publish(channel, "before the subscribe")
+        others = _connections_to_pulsar()
+        async with (
+            Broadcast(PULSAR_URL) as broadcast,
+            broadcast.subscribe(channel) as subscriber,
+        ):
+            connections = _connections_to_pulsar() - others
+            assert connections
+            _cut(connections)
+            # The client connects again after 0.1 seconds.
+            for message in messages:
+                await publisher.publish(channel, message)
+            assert await receive(subscriber, 20, 10) == messages
+
+
+async def test_topics_without_message_ids_are_read_from_their_end() -> None:
+    channel = f"non-persistent://public/default/chatroom-{uuid4().hex}"
+    async with (
+        Broadcast(PULSAR_URL) as broadcast,
+        broadcast.subscribe(channel) as subscriber,
+    ):
+        await broadcast.publish(channel, "hello")
+        assert await receive(subscriber, 1) == ["hello"]

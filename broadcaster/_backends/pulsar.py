@@ -7,7 +7,6 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from typing import Any, cast
 from urllib.parse import ParseResult, urlparse
-from uuid import uuid4
 
 import pulsar
 
@@ -20,6 +19,8 @@ logger = logging.getLogger(__name__)
 CLOSE_GRACE_SECONDS = 2.0
 # How often a send that waits for its answer looks whether the client is closed.
 CLOSED_POLL_SECONDS = 0.1
+# How long subscribe() waits for the last message of a topic that has messages.
+LAST_MESSAGE_TIMEOUT_SECONDS = 5.0
 
 
 def _port_of(url: ParseResult) -> int | None:
@@ -56,20 +57,29 @@ async def _close_when_open(
 
 
 def _open_reader(client: pulsar.Client, channel: str) -> pulsar.Reader:
-    """Open a reader for what is published from now on.
+    """Open a reader that starts after the last message that the topic has now.
 
-    A reader that starts at "latest" does so again when it reconnects before its first message,
-    and skips what was published meanwhile. So it starts after the last message instead. Only a
-    consumer can name that one, and not for a partitioned topic.
+    A reader that starts at "latest" and has not received anything does so again whenever its
+    client reconnects, and skips what was published meanwhile. One that starts at a message ID
+    goes on from there.
     """
-    consumer = client.subscribe(channel, f"broadcast_position_{uuid4().hex}", receiver_queue_size=1)
-    try:
-        start = consumer.get_last_message_id()
-    except pulsar.OperationNotSupported:
-        start = pulsar.MessageId.latest
-    finally:
-        # Left on the broker, the subscription would keep every message from now on.
-        consumer.unsubscribe()
+    start: Any = pulsar.MessageId.latest
+    topic = client.get_topic_partitions(channel)[0]
+    # Pulsar has no such ID for a topic with partitions, or one that it does not store.
+    if topic.startswith("persistent://") and topic.endswith(channel):
+        # Reads the last message again. A consumer could ask for its ID, but would leave a
+        # subscription on the broker if this process ended meanwhile.
+        last = client.create_reader(channel, start, start_message_id_inclusive=True)
+        try:
+            if last.has_message_available():
+                timeout = int(LAST_MESSAGE_TIMEOUT_SECONDS * 1000)
+                start = last.read_next(timeout_millis=timeout).message_id()
+            else:
+                start = pulsar.MessageId.earliest
+        except pulsar.Timeout:
+            logger.debug("The last message of a Pulsar topic did not arrive")
+        finally:
+            last.close()
     return cast("pulsar.Reader", client.create_reader(channel, start))
 
 

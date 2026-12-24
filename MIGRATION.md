@@ -108,8 +108,9 @@ shared one Pulsar subscription for each channel, and each message reached only o
 that your application does not rely on that to handle a message once. While both versions run,
 every `Broadcast` on the new one receives all messages, and those on 0.2.7 go on sharing them.
 
-A subscriber receives what is published after its `subscribe()` returned. Messages published while
-nobody subscribes are no longer kept, and some can be missing after a lost connection.
+A subscriber receives what is published after its `subscribe()` returned, also after a lost
+connection. The [README](README.md#pulsar) lists the exceptions. Messages published while nobody
+subscribes are no longer kept for the next subscriber.
 
 The subscription of 0.2.7, `broadcast_subscription_<channel>`, stays on the broker. Once the last
 process with 0.2.7 is gone, nothing reads it and it keeps every new message. Delete it for each
