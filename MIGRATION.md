@@ -1,4 +1,4 @@
-# Upgrading from 0.2.7 to 0.3.0
+# Upgrading from 0.2.7 to 1.0.0
 
 The distribution name `permit-broadcaster`, the import `broadcaster` and the channel API stay the
 same, and so do the channel names and messages on the broker. Instances of both versions can
