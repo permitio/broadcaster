@@ -16,7 +16,7 @@ function object(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-const runtime = ['aiokafka', 'anyio', 'asyncpg', 'pulsar-client', 'redis'];
+const runtime = ['aiokafka', 'asyncpg', 'pulsar-client', 'redis'];
 const required = {
   pip: runtime,
   uv: [...runtime, 'pytest'],

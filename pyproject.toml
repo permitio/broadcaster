@@ -29,7 +29,7 @@ Changelog = "https://github.com/permitio/broadcaster/blob/master/CHANGELOG.md"
 [project.optional-dependencies]
 kafka = ["aiokafka>=0.15.0,<1"]
 postgres = ["asyncpg>=0.32.0,<1"]
-pulsar = ["pulsar-client>=3.13.0,<4", "anyio>=4.16.0,<5"]
+pulsar = ["pulsar-client>=3.13.0,<4"]
 redis = ["redis>=8.2.1,<9"]
 test = ["pytest>=9.2.0,<10", "pytest-asyncio>=1.5.0,<2", "pytest-timeout>=2.4.0,<3"]
 

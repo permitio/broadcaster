@@ -871,7 +871,6 @@ postgres = [
     { name = "asyncpg" },
 ]
 pulsar = [
-    { name = "anyio" },
     { name = "pulsar-client" },
 ]
 redis = [
@@ -910,7 +909,6 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "aiokafka", marker = "extra == 'kafka'", specifier = ">=0.15.0,<1" },
-    { name = "anyio", marker = "extra == 'pulsar'", specifier = ">=4.16.0,<5" },
     { name = "asyncpg", marker = "extra == 'postgres'", specifier = ">=0.32.0,<1" },
     { name = "pulsar-client", marker = "extra == 'pulsar'", specifier = ">=3.13.0,<4" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=9.2.0,<10" },
