@@ -176,6 +176,9 @@ Set the following environment variables before constructing `Broadcast`.
 arrive. A missing topic is created if the brokers allow it (`auto.create.topics.enable`).
 Otherwise `subscribe()` fails after 40 seconds. A message that is not UTF-8 text is skipped.
 
+Every channel that is added or left while others are open takes about 0.1 seconds, one after
+the other. Use few channels, or another backend, when they change often.
+
 A channel is a Kafka topic, so its name has 1 to 249 letters, digits, `.`, `_` and `-`.
 `subscribe()` and `publish()` raise `ValueError` for any other.
 

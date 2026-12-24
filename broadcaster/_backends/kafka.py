@@ -19,6 +19,9 @@ SUBSCRIBE_TIMEOUT_SECONDS = 40.0
 ASSIGNMENT_POLL_SECONDS = 0.01
 ASSIGNMENT_POLLS = 100
 QUIET_SECONDS_BEFORE_CHECK = 1.0
+# How long a broker holds a request for messages when there are none. Meanwhile it answers
+# nothing else on that connection, so a change of the channels waits for it.
+FETCH_WAIT_MILLISECONDS = 100
 
 TOPIC_NAME = re.compile(r"(?!\.{1,2}\Z)[a-zA-Z0-9._-]{1,249}")
 
@@ -79,7 +82,9 @@ class KafkaBackend(BroadcastBackend):
         self._resume.clear()
         self._updating = asyncio.Lock()
         self._producer = AIOKafkaProducer(**self._client_options)
-        self._consumer = AIOKafkaConsumer(**self._client_options)
+        self._consumer = AIOKafkaConsumer(
+            **self._client_options, fetch_max_wait_ms=FETCH_WAIT_MILLISECONDS
+        )
         self._clients = [self._producer, self._consumer]
         await self._producer.start()
         await self._consumer.start()

@@ -55,6 +55,19 @@ async def test_leaving_one_channel_keeps_the_other(topics: tuple[str, str]) -> N
         assert await receive(staying, 1) == ["still here"]
 
 
+async def test_an_idle_consumer_does_not_hold_up_a_change_of_channels(
+    topics: tuple[str, str],
+) -> None:
+    one, two = topics
+    async with Broadcast(KAFKA_URL) as broadcast, broadcast.subscribe(one):
+        async with broadcast.subscribe(two):
+            pass
+        async with asyncio.timeout(5):
+            for _ in range(10):
+                async with broadcast.subscribe(two):
+                    pass
+
+
 async def test_other_channels_coming_and_going_lose_and_repeat_nothing(
     topics: tuple[str, str],
 ) -> None:
