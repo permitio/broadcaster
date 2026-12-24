@@ -56,6 +56,9 @@ def test_tls_verification(query: str, cert_reqs: str, *, check_hostname: bool) -
         (f"redis://:{PRIVATE}@localhost:port", "port"),
         (f"redis://:{PRIVATE}@localhost:70000", "port"),
         (f"redis://user:{PRIVATE}", "port"),
+        (f"redis://:{PRIVATE}@localhost:0", "port"),
+        (f"redis://:{PRIVATE}%E9@localhost", "UTF-8"),
+        (f"redis://{PRIVATE}%E9:pw@localhost", "UTF-8"),
         (f"redis://:{PRIVATE}/tail@localhost", "'@' after its host"),
         (f"redis://:{PRIVATE}?tail@localhost", "'@' after its host"),
         (f"redis://:{PRIVATE}#tail@localhost", "'@' after its host"),
@@ -84,4 +87,4 @@ def test_url_that_cannot_be_honoured_is_refused(url: str, reason: str) -> None:
     error: BaseException | None = refusal.value
     while error is not None:
         assert PRIVATE not in str(error)
-        error = error.__cause__ or (None if error.__suppress_context__ else error.__context__)
+        error = error.__cause__ or error.__context__

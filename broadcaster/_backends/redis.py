@@ -57,18 +57,19 @@ def connection_options(url: str) -> dict[str, Any]:
         )
     if parts.fragment:
         raise ValueError("The Redis URL has a fragment ('#'), which means nothing to Redis")
-    try:
+    port: int | None = 0
+    with contextlib.suppress(ValueError):
         port = parts.port
-    except ValueError:
-        # Not chained: the original error quotes a part of the URL.
-        raise ValueError("The port in the Redis URL is not a number from 0 to 65535") from None
+    if port == 0:
+        # Raised here, so that the error stands alone.
+        raise ValueError("The port in the Redis URL is not a number from 1 to 65535")
     if not re.fullmatch(r"/?|/[0-9]+", parts.path):
         raise ValueError("The path of the Redis URL is not a database number, such as /1")
     options: dict[str, Any] = {
         "host": parts.hostname or "localhost",
         "port": port or 6379,
-        "username": unquote(parts.username or "") or None,
-        "password": unquote(parts.password or "") or None,
+        "username": _decoded(parts.username),
+        "password": _decoded(parts.password),
         "db": int(parts.path[1:] or 0),
     }
     query = dict(parse_qsl(parts.query, keep_blank_values=True))
@@ -83,6 +84,15 @@ def connection_options(url: str) -> dict[str, Any]:
     elif query:
         raise ValueError("The Redis URL has TLS options, which need the rediss:// scheme")
     return options
+
+
+def _decoded(credential: str | None) -> str | None:
+    with contextlib.suppress(UnicodeDecodeError):
+        return unquote(credential or "", errors="strict") or None
+    # Raised here, so that the error stands alone.
+    raise ValueError(
+        "The user name or the password in the Redis URL is not UTF-8 text once percent-decoded"
+    )
 
 
 def _tls_options(query: dict[str, str]) -> dict[str, Any]:
