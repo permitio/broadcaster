@@ -444,6 +444,24 @@ async def test_a_silent_connection_is_not_followed_by_a_silent_idle_one(
         await within(two.publish("chatroom", "hello"))
 
 
+async def test_a_publish_without_an_answer_gives_up_the_idle_connections_at_once(
+    database: Database, proxy: SilentProxy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("broadcaster._backends.postgres.COMMAND_TIMEOUT", 1.0)
+    monkeypatch.setattr("broadcaster._backends.postgres.RELEASE_TIMEOUT", 0.3)
+    # asyncpg closes the idle connection in a task of its own, whose timeout nobody awaits.
+    asyncio.get_running_loop().set_exception_handler(lambda _loop, _context: None)
+    url = proxy.url_to(database)
+    async with Broadcast(url) as broadcast:
+        async with Broadcast(url):
+            pass  # Leaves an idle connection in the pool.
+        proxy.failover()
+        with pytest.raises(TimeoutError):
+            await within(broadcast.publish("chatroom", "lost"))
+        async with Broadcast(url) as other:
+            await within(other.publish("chatroom", "hello"))
+
+
 @pytest.mark.parametrize("ending", [SilentProxy.silence, SilentProxy.failover])
 async def test_a_quiet_subscriber_learns_that_the_server_went_silent(
     database: Database,
