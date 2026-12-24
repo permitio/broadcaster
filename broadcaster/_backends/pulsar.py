@@ -16,6 +16,8 @@ logger = logging.getLogger(__name__)
 
 # How long disconnect() waits for the broker to answer the calls in progress.
 CLOSE_GRACE_SECONDS = 2.0
+# Messages that are sent before their answers are waited for.
+MAX_UNANSWERED = 1000
 # How often a send that waits for its answer looks whether the client is closed.
 CLOSED_POLL_SECONDS = 0.1
 
@@ -170,6 +172,10 @@ class PulsarBackend(BroadcastBackend):
     async def publish(self, channel: str, message: str) -> None:
         await self._send(channel, [str(message).encode()])
 
+    @override
+    async def publish_many(self, channel: str, messages: Sequence[str]) -> None:
+        await self._send(channel, [message.encode() for message in messages])
+
     async def _send(self, channel: str, contents: Sequence[bytes]) -> None:
         if self._client is None:
             raise RuntimeError("Not connected to Pulsar broker")
@@ -179,13 +185,16 @@ class PulsarBackend(BroadcastBackend):
         if creating is None or _failed(creating):
             # A task, which publishes at the same time share and a cancelled one leaves behind.
             creating = self._producers[channel] = asyncio.create_task(
-                asyncio.to_thread(self._client.create_producer, channel)
+                # It would refuse what does not fit in its queue, not wait.
+                asyncio.to_thread(self._client.create_producer, channel, block_if_queue_full=True)
             )
         await asyncio.wait({creating})
         if creating.cancelled():
             raise RuntimeError("Not connected to Pulsar broker")
         try:
-            await asyncio.to_thread(_send_all, creating.result(), contents, client_closed)
+            for start in range(0, len(contents), MAX_UNANSWERED):
+                part = contents[start : start + MAX_UNANSWERED]
+                await asyncio.to_thread(_send_all, creating.result(), part, client_closed)
         except Exception:
             # Another publish that failed on this producer may have replaced it already.
             if self._producers.get(channel) is creating:
