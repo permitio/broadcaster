@@ -235,7 +235,12 @@ are not. Catch the base class of your driver too.
 | Pulsar | `pulsar.PulsarException` |
 
 `disconnect()` ends every subscriber and releases the backend. It does not raise the error
-that ended the subscribers a second time.
+that ended the subscribers a second time. It also ends a `connect()` or `subscribe()` in
+progress, which raises `BroadcastDisconnected`.
+
+A connection belongs to the event loop that ran `connect()`. Using it from another loop raises
+`RuntimeError`, so give each loop a `Broadcast` of its own. Once a loop has closed, `connect()`
+opens a new connection in the next one.
 
 ## Project information
 

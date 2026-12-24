@@ -14,7 +14,9 @@ See the [upgrade guide](MIGRATION.md) for what to check before you upgrade.
   new `BroadcastDisconnected`, a `ConnectionError`. `connect()` can be called again after it.
 - Release the backend on every `disconnect()`, also after a failed or cancelled `connect()`,
   and unsubscribe when the body of `subscribe()` raises, or when subscribing fails or is
-  cancelled. `disconnect()` ends a `subscribe()` in progress.
+  cancelled. `disconnect()` ends a `connect()` and a `subscribe()` in progress.
+- Connect again after an event loop that closed without a `disconnect()`. Raise a
+  `RuntimeError` when a connected `Broadcast` is used from another open event loop.
 - Raise `BroadcastDisconnected` from `subscribe()` and `publish()` before `connect()`. Do
   nothing in `connect()` when connected and in `disconnect()` when not connected.
 - Raise `BroadcastDisconnected` from a `publish()` that fails after the connection was lost or
@@ -37,7 +39,8 @@ See the [upgrade guide](MIGRATION.md) for what to check before you upgrade.
 - Kafka, Pulsar and Redis: skip messages that are not UTF-8 text.
 - Pulsar: end subscribers when a receiver fails. Start each connection with an empty queue.
   Receive each channel in a thread of its own, so that many channels do not block the
-  application. Close the consumer of a cancelled `subscribe()`.
+  application. Close the consumer of a cancelled `subscribe()`. Let the process exit when
+  its event loop ended without a `disconnect()`.
 - Type subscribers as async iterators of `Event`, and export `Subscriber` and
   `Unsubscribed`.
 - Annotate the message of `publish()` as `str`. Only type checkers notice.
