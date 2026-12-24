@@ -68,7 +68,12 @@ def split_keepalive_options(url: str) -> tuple[str, dict[str, int]]:
     remaining = []
     for key, value in parse_qsl(parts.query, keep_blank_values=True):
         if key in KEEPALIVE_PARAMS:
-            options[key] = int(value)
+            try:
+                options[key] = int(value)
+            except ValueError:
+                raise ValueError(
+                    f"{key} in the Postgres URL must be a whole number, got {value!r}"
+                ) from None
         else:
             remaining.append((key, value))
     clean_url = urlunsplit(parts._replace(query=urlencode(remaining)))

@@ -55,7 +55,7 @@ def test_keepalives_zero_disables() -> None:
 
 
 def test_non_integer_value_is_an_error_not_a_silent_default() -> None:
-    with pytest.raises(ValueError, match="soon"):
+    with pytest.raises(ValueError, match=r"keepalives_idle .*'soon'"):
         split_keepalive_options(PG_URL + "?keepalives_idle=soon")
 
 
