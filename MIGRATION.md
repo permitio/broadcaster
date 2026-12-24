@@ -5,13 +5,19 @@ same, and so do the channel names and messages on the broker. Instances of both 
 share a broker, so you can upgrade them one by one. With Pulsar, read
 [M06](#m06--pulsar-subscriptions) before you do.
 
+If your application uses `fastapi-websocket-pubsub`, upgrade that to 2.0 together with this
+release. An older one does not subscribe again after its subscriber ends, and with Redis a
+subscriber now ends when its connection is lost. If you cannot upgrade it yet, pin
+`permit-broadcaster==0.2.7`. Without the pin you can get the new version, because
+`fastapi-websocket-pubsub` 0.3.6 to 0.3.9 accept any version below 3.
+
 The steps are in the order in which an application needs them. The first three can stop it from
 starting. The [changelog](CHANGELOG.md) lists every change.
 
 ## M01 · Python and drivers
 
-Version 0.3.0 requires Python 3.11 or newer. The extras now have minimum versions, so raise the
-pin of an older driver and regenerate your lockfile.
+Use Python 3.11 or newer. The extras now have minimum versions, so raise the pin of an older
+driver and regenerate your lockfile.
 
 | Extra | Driver |
 | --- | --- |
@@ -100,7 +106,7 @@ base classes. Those of Redis are in `redis.exceptions`, no longer in `asyncio_re
 Every `Broadcast` now receives all messages of the channels it subscribes to. In 0.2.7 they
 shared one Pulsar subscription for each channel, and each message reached only one of them. Check
 that your application does not rely on that to handle a message once. While both versions run,
-every `Broadcast` on 0.3.0 receives all messages, and those on 0.2.7 go on sharing them.
+every `Broadcast` on the new one receives all messages, and those on 0.2.7 go on sharing them.
 
 A subscriber receives what is published after its `subscribe()` returned. Messages published while
 nobody subscribes are no longer kept, and some can be missing after a lost connection.

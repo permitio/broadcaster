@@ -118,7 +118,7 @@ not wait for each other's replies. A `publish()` that takes longer than 10 secon
 in the log.
 
 `CLIENT LIST` shows both connections with a `lib-name` such as
-`redis-py(permit-broadcaster_v0.3.0)`. A server that refuses `CLIENT SETINFO` works without it.
+`redis-py(permit-broadcaster_v<version>)`. A server that refuses `CLIENT SETINFO` works without it.
 
 ### PostgreSQL
 
