@@ -12,6 +12,8 @@ See the [upgrade guide](MIGRATION.md) for what to check before you upgrade.
 - Release the backend on every `disconnect()`, also after a failed or cancelled `connect()`,
   and unsubscribe when the body of `subscribe()` raises, or when subscribing fails or is
   cancelled. `disconnect()` ends a `subscribe()` in progress.
+- Raise `BroadcastDisconnected` from `subscribe()` and `publish()` before `connect()`. Do
+  nothing in `connect()` when connected and in `disconnect()` when not connected.
 - Raise a `ValueError` with a clear message for an invalid broadcast URL.
 - Redis: replace `asyncio-redis` with `redis`. End subscribers when their connection is lost
   or the server goes silent, publish on a connection of its own, and accept a username, a
@@ -19,8 +21,8 @@ See the [upgrade guide](MIGRATION.md) for what to check before you upgrade.
   reached, instead of trying until it can.
 - PostgreSQL: keep one pool per event loop and open it with 2 connections instead of 10. Run
   one operation at a time on a connection. Let a publish in progress finish on `disconnect()`,
-  and wait at most 10 seconds for a connection to be released. Replace idle connections after one is lost. Limit how long unacknowledged data
-  waits on Linux.
+  and wait at most 10 seconds for a connection to be released. Replace idle connections
+  after one is lost. Limit how long unacknowledged data waits on Linux.
 - Kafka: keep the other channels, and their position, when a channel is added or left. Return
   from `subscribe()` once the topic is assigned. Refuse credentials in the URL.
 - Kafka, Pulsar and Redis: skip messages that are not UTF-8 text.
