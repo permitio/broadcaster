@@ -153,39 +153,6 @@ test('empty or skipped test suites turn CI red', (context) => {
   assert.equal(check('<testcase/><testcase><skipped/></testcase>'), 1);
 });
 
-test('only Slack webhooks receive an actionable alert after a failed master run', (context) => {
-  const cwd = fixture(context);
-  const body = join(cwd, 'payload');
-  writeFileSync(join(cwd, 'curl'), '#!/usr/bin/env bash\nset -euo pipefail\ncat >payload\n', {
-    mode: 0o700,
-  });
-  const run = (webhook: string, result: string) =>
-    spawnSync('bash', [resolve('.github/scripts/ci-alert.sh')], {
-      cwd,
-      env: {
-        PATH: `${cwd}:${process.env['PATH']}`,
-        GITHUB_SERVER_URL: 'https://github.com',
-        GITHUB_REPOSITORY: 'permitio/broadcaster',
-        GITHUB_RUN_ID: '42',
-        WEBHOOK: webhook,
-        RESULT: result,
-      },
-    });
-  assert.equal(run('', 'failure').status, 1);
-  assert.equal(run('https://example.com/services/test', 'failure').status, 1);
-  for (const [result, message] of Object.entries({
-    failure: 'failed',
-    cancelled: 'was cancelled',
-    skipped: 'did not run',
-  })) {
-    const webhook = ['https://hooks.slack.com', 'services', 'fixture'].join('/');
-    assert.equal(run(webhook, result).status, 0);
-    const payload = JSON.parse(readFileSync(body, 'utf8')) as { text: string };
-    assert.ok(payload.text.includes(`permitio/broadcaster CI ${message} on master`));
-    assert.match(payload.text, /permitio\/broadcaster\/actions\/runs\/42/u);
-  }
-});
-
 test('release outputs bind the SBOM and both tested distributions', (context) => {
   const cwd = fixture(context);
   mkdirSync(join(cwd, 'dist'));

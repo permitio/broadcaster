@@ -41,6 +41,22 @@ uv run --locked --all-extras prek run --all-files
 Keep dependency metadata and lockfiles in sync. For an intentional Python dependency
 change, update `pyproject.toml`, run `uv lock`, inspect `uv.lock` and rerun `scripts/install`.
 
+## Slack messages
+
+[`permitio/actions/slack-notify`](https://github.com/permitio/actions/tree/main/slack-notify)
+builds and posts every Slack message. The job that posts holds the whole message in the
+`config` of its step `post`.
+
+| Workflow | Message | Secret with the webhook |
+| --- | --- | --- |
+| `release.yml` | The result of a release | `PERMITIO_RND_SLACK_WEBHOOK_URL` |
+| `tests.yml` | CI did not pass on `master` | `PERMITIO_RND_SLACK_WEBHOOK_URL` |
+| `weekly.yml` | A weekly scan with findings or without a full result | `PERMITIO_SECURITY_ALERTS_SLACK_WEBHOOK_URL` |
+
+To change a message, edit its `config` and run `pnpm test`. To try it without posting,
+add `dry-run: true` to the step. The output `payload` then holds the message. Logs are
+public, so leave the message of `weekly.yml` out of them.
+
 ## Test with brokers
 
 `scripts/test` runs the unit tests without brokers. For integration tests, use Docker

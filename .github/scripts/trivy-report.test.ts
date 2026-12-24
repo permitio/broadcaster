@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { InputError } from '#ci/slack.ts';
+import { InputError } from '#ci/input-error.ts';
 import { parseTrivy } from '#ci/trivy-report.ts';
 
 const runtime = ['asyncpg', 'aiokafka', 'redis', 'pulsar-client', 'anyio'].map((Name) => ({

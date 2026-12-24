@@ -162,7 +162,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      - name: Check workflow code and render notification cases offline
+      - name: Check and test the workflow scripts
         if: ${{ !inputs.weekly }}
         run: |
           set -euo pipefail

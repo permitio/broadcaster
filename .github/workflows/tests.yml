@@ -88,15 +88,35 @@ jobs:
       github.repository == 'permitio/broadcaster'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    permissions:
-      contents: read
+    permissions: {}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          sparse-checkout: .github/scripts
       - name: Alert on a master branch failure
+        id: post
+        uses: permitio/actions/slack-notify@6b18f2be28883bd66ee2efdf44cdf98fa789cc4d # v1.0.0
+        with:
+          webhook-url: ${{ secrets.PERMITIO_RND_SLACK_WEBHOOK_URL }}
+          if-no-webhook: warn
+          message: checks
+          needs: ${{ toJSON(needs) }}
+          config: |
+            { "title": "CI" }
+      # See the same step of weekly.yml.
+      - name: Fail without a webhook
+        if: >-
+          ${{ always() && steps.post.outputs.outcome == 'not-configured' &&
+          github.repository == 'permitio/broadcaster' }}
+        run: |
+          echo '::error::PERMITIO_RND_SLACK_WEBHOOK_URL is not set.'
+          exit 1
+      # See the last step of weekly.yml.
+      - name: Post that the message was not posted
+        if: ${{ always() && steps.post.outputs.outcome == '' }}
         env:
           WEBHOOK: ${{ secrets.PERMITIO_RND_SLACK_WEBHOOK_URL }}
-          RESULT: ${{ needs.gate.result }}
-        run: bash .github/scripts/ci-alert.sh
+          TEXT: ':rotating_light: ${{ github.repository }} CI did not pass on master.'
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          jq -n --arg text "$TEXT <$RUN|View the run>" '{text: $text}' |
+            curl --fail --silent --show-error --proto '=https' --max-time 10 --retry 2 \
+              --header 'Content-Type: application/json' --data-binary @- \
+              --config <(printf 'url = "%s"\n' "$WEBHOOK") >/dev/null
