@@ -252,6 +252,7 @@ class PostgresBackend(BroadcastBackend):
         self._listen_queue.put_nowait(Event(channel=channel, message=payload))
 
     async def _termination_listener(self, _connection: object) -> None:
+        logger.warning("Lost the Postgres connection: ending its subscribers")
         # What ended this connection may be ending the idle ones, and the pool would hand
         # those out until it notices. Expired connections are replaced instead.
         await self._pool.expire_connections()

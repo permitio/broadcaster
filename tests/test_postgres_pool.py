@@ -3,6 +3,7 @@
 import asyncio
 import functools
 import gc
+import logging
 import os
 import socket
 import threading
@@ -266,7 +267,7 @@ async def test_a_server_that_never_answers_does_not_block_other_urls(database: D
 
 
 async def test_a_killed_connection_ends_the_subscriber_and_frees_its_place(
-    database: Database, monkeypatch: pytest.MonkeyPatch
+    database: Database, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     monkeypatch.setenv(LIMIT_VARIABLE, "1")
     async with (
@@ -277,6 +278,9 @@ async def test_a_killed_connection_ends_the_subscriber_and_frees_its_place(
         with pytest.raises(Unsubscribed):
             await within(subscriber.get())
     assert await within(_round_trip(database.url)) == ["hello"]
+    # Once, for the lost connection, and not for the ones that ended with a disconnect.
+    (warning,) = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert "Lost the Postgres connection" in warning.getMessage()
 
 
 class SilentProxy:
