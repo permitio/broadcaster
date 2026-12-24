@@ -21,7 +21,7 @@ See the [upgrade guide](MIGRATION.md) for what to check before you upgrade.
 - Redis: replace `asyncio-redis` with `redis`. End subscribers when their connection is lost
   or the server goes silent, publish on a connection of its own, and accept a username, a
   database number and TLS options in the URL. Raise from `connect()` when Redis cannot be
-  reached, instead of trying until it can.
+  reached, instead of trying until it can. Name this library in `CLIENT LIST`.
 - PostgreSQL: keep one pool per event loop and open it with 2 connections instead of 10. Run
   one operation at a time on a connection, and wait at most 10 seconds for the server to
   answer it. Let a publish in progress finish on `disconnect()`, and wait at most 10 seconds

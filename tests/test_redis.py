@@ -5,6 +5,7 @@ import errno
 import socket
 import time
 from collections.abc import Iterator
+from importlib import metadata
 from typing import Any
 
 import pytest
@@ -476,6 +477,37 @@ async def test_backend_connects_again_after_a_loss(server: RedisServer) -> None:
         server.cli("CLIENT", "KILL", "TYPE", "pubsub")
         assert await within(backend.next_published()) is None
         await backend.disconnect()
+
+
+async def test_client_list_names_this_library(server: RedisServer) -> None:
+    name = f"lib-name=redis-py(permit-broadcaster_v{metadata.version('permit-broadcaster')})"
+    async with Broadcast(server.url) as broadcast, broadcast.subscribe("chatroom"):
+        for kind in ("normal", "pubsub"):
+            clients = server.cli("CLIENT", "LIST", "TYPE", kind).splitlines()
+            assert len([client for client in clients if name in client.split()]) == 1
+
+
+async def test_user_that_may_not_set_client_info(server: RedisServer) -> None:
+    server.cli("ACL", "SETUSER", "app", "on", ">pw", "&*", "+@all", "-client|setinfo")
+    try:
+        await _assert_works(f"redis://app:pw@localhost:{server.port}")
+        assert "client|setinfo" in server.cli("ACL", "LOG")
+    finally:
+        server.cli("ACL", "DELUSER", "app")
+
+
+async def test_server_without_the_client_command() -> None:
+    with run_redis("--rename-command", "CLIENT", "") as server:
+        await _assert_works(server.url)
+
+
+def test_driver_info_without_package_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    def not_installed(name: str) -> str:
+        raise metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(metadata, "version", not_installed)
+    name = redis_backend.driver_info().formatted_name
+    assert name == "redis-py(permit-broadcaster_vunknown)"
 
 
 async def test_connections_have_tcp_keepalive(server: RedisServer) -> None:

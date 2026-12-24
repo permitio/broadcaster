@@ -112,6 +112,9 @@ message but before it replied, the message is delivered twice. A `publish()` tha
 longer than 10 seconds raises `redis.exceptions.TimeoutError`. A message that is not UTF-8
 text is skipped, with a warning in the log.
 
+`CLIENT LIST` shows both connections with a `lib-name` such as
+`redis-py(permit-broadcaster_v0.3.0)`. A server that refuses `CLIENT SETINFO` works without it.
+
 ### PostgreSQL
 
 Both `postgres://` and `postgresql://` select this backend. Every `Broadcast` with the

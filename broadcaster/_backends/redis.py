@@ -4,9 +4,11 @@ import logging
 import re
 from collections import deque
 from collections.abc import AsyncGenerator, Callable
+from importlib import metadata
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlsplit
 
+from redis import DriverInfo
 from redis.asyncio import Connection, SSLConnection
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import RedisError, ResponseError
@@ -38,6 +40,18 @@ TLS_OPTIONS = (
 )
 CERT_REQS = ("none", "optional", "required")
 BOOLEANS = {"true": True, "yes": True, "1": True, "false": False, "no": False, "0": False}
+
+
+def driver_info() -> DriverInfo:
+    """Return the names and versions that Redis shows for a connection in CLIENT LIST."""
+    try:
+        version = metadata.version("permit-broadcaster")
+    except metadata.PackageNotFoundError:
+        version = "unknown"
+    return DriverInfo().add_upstream_driver("permit-broadcaster", version)
+
+
+DRIVER_INFO = driver_info()
 
 
 def connection_options(url: str) -> dict[str, Any]:
@@ -187,6 +201,7 @@ class RedisBackend(BroadcastBackend):
             **self._options,
             # RESP3 hands messages over as push data, outside of the replies.
             protocol=2,
+            driver_info=DRIVER_INFO,
             socket_connect_timeout=CONNECT_TIMEOUT_SECONDS,
             socket_timeout=CONNECT_TIMEOUT_SECONDS,
             socket_keepalive=True,
