@@ -96,10 +96,14 @@ class PulsarBackend(BroadcastBackend):
             self._producers[channel] = await asyncio.to_thread(
                 self._client.create_producer, channel
             )
+        producer = self._producers[channel]
         try:
-            await asyncio.to_thread(self._producers[channel].send, str(message).encode())
+            await asyncio.to_thread(producer.send, str(message).encode())
         except Exception:
-            await _close(self._producers.pop(channel))
+            # Another publish that failed on this producer may have replaced it already.
+            if self._producers.get(channel) is producer:
+                del self._producers[channel]
+                await _close(producer)
             raise
 
     @override

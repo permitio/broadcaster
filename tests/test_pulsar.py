@@ -1,5 +1,6 @@
 """The Pulsar backend, on a client the tests control."""
 
+import asyncio
 import logging
 import queue
 
@@ -137,3 +138,19 @@ async def test_a_failed_connect_is_left_to_the_caller(
     with pytest.raises(RuntimeError, match="no broker"):
         await Broadcast("pulsar://localhost").connect()
     assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+async def test_concurrent_publishes_that_fail_raise_the_error_of_the_driver(
+    client: FakeClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(_producer: FakeProducer, _content: bytes) -> None:
+        raise RuntimeError("no broker")
+
+    async with Broadcast("pulsar://localhost") as broadcast, broadcast.subscribe("one"):
+        await broadcast.publish("one", "opens the producer")
+        monkeypatch.setattr(FakeProducer, "send", fail)
+        errors = await asyncio.gather(
+            *(broadcast.publish("one", "lost") for _ in range(3)), return_exceptions=True
+        )
+    assert [str(error) for error in errors] == ["no broker"] * 3
+    assert client.closed
