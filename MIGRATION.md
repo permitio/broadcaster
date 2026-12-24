@@ -1,4 +1,4 @@
-# Upgrading from 0.2.7 to 1.0.0
+# Upgrading from 0.2.7 to 0.3.0
 
 The distribution name `permit-broadcaster`, the import `broadcaster` and the channel API stay the
 same, and so do the channel names and messages on the broker. Instances of both versions can
@@ -9,7 +9,7 @@ If your application uses `fastapi-websocket-pubsub`, upgrade that to 2.0 togethe
 release. An older one does not subscribe again after its subscriber ends, and with Redis a
 subscriber now ends when its connection is lost. If you cannot upgrade it yet, pin
 `permit-broadcaster==0.2.7`. Without the pin you can get the new version, because
-`fastapi-websocket-pubsub` 0.3.6 to 0.3.9 accept any version below 3.
+`fastapi-websocket-pubsub` 0.3.0 to 0.3.2 and 0.3.6 to 1.0.1 accept it.
 
 The steps are in the order in which an application needs them. The first three can stop it from
 starting. The [changelog](CHANGELOG.md) lists every change.
