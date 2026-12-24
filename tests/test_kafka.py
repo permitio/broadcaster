@@ -7,11 +7,12 @@ import socket
 from uuid import uuid4
 
 import pytest
-from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
+from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, TopicPartition
 from aiokafka.client import AIOKafkaClient
 from aiokafka.errors import KafkaError
 
-from broadcaster import Broadcast
+from broadcaster import Broadcast, BroadcastDisconnected
+from broadcaster._backends.kafka import KafkaBackend
 from broadcaster._base import Subscriber
 from tests.helpers import receive, within
 
@@ -100,6 +101,49 @@ async def test_leaving_a_channel_during_an_outage_keeps_the_others(
         await publisher.publish(one, "after")
         assert await receive(staying, 2) == ["during", "after"]
         await assert_nothing_arrives(staying)
+
+
+async def test_a_cancelled_subscribe_leaves_the_other_channel_as_it_was(
+    topics: tuple[str, str],
+) -> None:
+    one, two = topics
+
+    async def subscribe() -> None:
+        async with broadcast.subscribe(two):
+            pass
+
+    async with Broadcast(KAFKA_URL) as broadcast, broadcast.subscribe(one) as staying:
+        # Each delay ends the subscribe at another step.
+        for number, delay in enumerate((0, 0.003, 0.01, 0.03, 0.1)):
+            subscribing = asyncio.create_task(subscribe())
+            await asyncio.sleep(delay)
+            subscribing.cancel()
+            await within(asyncio.gather(subscribing, return_exceptions=True))
+            assert isinstance(broadcast._backend, KafkaBackend)
+            assert broadcast._backend._consumer.subscription() == {one}
+            await broadcast.publish(one, str(number))
+            assert await receive(staying, 1) == [str(number)]
+
+
+async def test_disconnect_ends_a_subscribe_that_waits_for_its_topic(
+    topics: tuple[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def assign_nothing(_backend: KafkaBackend) -> set[TopicPartition]:
+        await asyncio.sleep(0.01)
+        return set()
+
+    async def subscribe() -> None:
+        async with broadcast.subscribe(topics[0]):
+            pass
+
+    monkeypatch.setattr(KafkaBackend, "_update_subscription", assign_nothing)
+    broadcast = Broadcast(KAFKA_URL)
+    await broadcast.connect()
+    subscribing = asyncio.create_task(subscribe())
+    await asyncio.sleep(0.5)
+    await within(broadcast.disconnect())
+    with pytest.raises(BroadcastDisconnected):
+        await within(subscribing)
 
 
 async def test_no_message_arrives_from_a_channel_that_was_left(topics: tuple[str, str]) -> None:
