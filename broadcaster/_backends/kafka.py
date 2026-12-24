@@ -3,6 +3,7 @@ import logging
 import os
 import re
 import ssl
+from typing import Any
 from urllib.parse import urlparse
 
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, TopicPartition
@@ -31,6 +32,23 @@ def _check_topic_name(channel: str) -> None:
         )
 
 
+def _ssl_context() -> ssl.SSLContext:
+    try:
+        return create_ssl_context(
+            cafile=os.environ.get("KAFKA_SSL_CAFILE"),
+            capath=os.environ.get("KAFKA_SSL_CAPATH"),
+            certfile=os.environ.get("KAFKA_SSL_CERTFILE"),
+            keyfile=os.environ.get("KAFKA_SSL_KEYFILE"),
+            password=os.environ.get("KAFKA_SSL_KEY_PASSWORD"),
+        )
+    except OSError as error:
+        # The error of a missing file does not say which file.
+        raise ValueError(
+            "The files that KAFKA_SSL_CAFILE, KAFKA_SSL_CAPATH, KAFKA_SSL_CERTFILE and "
+            f"KAFKA_SSL_KEYFILE name cannot be used: {error}"
+        ) from error
+
+
 class KafkaBackend(BroadcastBackend):
     """Consume UTF-8 messages from subscribed Kafka topics."""
 
@@ -38,41 +56,21 @@ class KafkaBackend(BroadcastBackend):
         # Credentials belong in the environment variables, wherever the '@' is.
         if "@" in url:
             raise ValueError("Use KAFKA_PLAIN_USERNAME and KAFKA_PLAIN_PASSWORD for credentials")
-        self._servers = urlparse(url).netloc.split(",")
         self._clients: list[AIOKafkaProducer | AIOKafkaConsumer] = []
         self._channels: set[str] = set()
         # The offset after the last message read from each partition.
         self._next_offsets: dict[TopicPartition, int] = {}
         # Where to go back to in the partitions that a new subscription moved to their end.
         self._resume: dict[TopicPartition, int] = {}
-        self._security_protocol = os.environ.get("KAFKA_SECURITY_PROTOCOL") or "PLAINTEXT"
-        self._sasl_mechanism = os.environ.get("KAFKA_SASL_MECHANISM") or "PLAIN"
-        self._sasl_plain_username = os.environ.get("KAFKA_PLAIN_USERNAME")
-        self._sasl_plain_password = os.environ.get("KAFKA_PLAIN_PASSWORD")
-        self._ssl_keyfile = os.environ.get("KAFKA_SSL_KEYFILE")
-        self._ssl_keypassword = os.environ.get("KAFKA_SSL_KEY_PASSWORD")
-        self._ssl_cafile = os.environ.get("KAFKA_SSL_CAFILE")
-        self._ssl_capath = os.environ.get("KAFKA_SSL_CAPATH")
-        self._ssl_certfile = os.environ.get("KAFKA_SSL_CERTFILE")
-        self._ssl_context = (
-            self._create_ssl_context() if self._security_protocol in ["SSL", "SASL_SSL"] else None
-        )
-
-    def _create_ssl_context(self) -> ssl.SSLContext:
-        try:
-            return create_ssl_context(
-                cafile=self._ssl_cafile,
-                capath=self._ssl_capath,
-                certfile=self._ssl_certfile,
-                keyfile=self._ssl_keyfile,
-                password=self._ssl_keypassword,
-            )
-        except OSError as error:
-            # The error of a missing file does not say which file.
-            raise ValueError(
-                "The files that KAFKA_SSL_CAFILE, KAFKA_SSL_CAPATH, KAFKA_SSL_CERTFILE and "
-                f"KAFKA_SSL_KEYFILE name cannot be used: {error}"
-            ) from error
+        security_protocol = os.environ.get("KAFKA_SECURITY_PROTOCOL") or "PLAINTEXT"
+        self._client_options: dict[str, Any] = {
+            "bootstrap_servers": urlparse(url).netloc.split(","),
+            "security_protocol": security_protocol,
+            "ssl_context": _ssl_context() if security_protocol in ("SSL", "SASL_SSL") else None,
+            "sasl_mechanism": os.environ.get("KAFKA_SASL_MECHANISM") or "PLAIN",
+            "sasl_plain_username": os.environ.get("KAFKA_PLAIN_USERNAME"),
+            "sasl_plain_password": os.environ.get("KAFKA_PLAIN_PASSWORD"),
+        }
 
     @override
     async def connect(self) -> None:
@@ -80,22 +78,8 @@ class KafkaBackend(BroadcastBackend):
         self._next_offsets.clear()
         self._resume.clear()
         self._updating = asyncio.Lock()
-        self._producer = AIOKafkaProducer(
-            bootstrap_servers=self._servers,
-            security_protocol=self._security_protocol,
-            ssl_context=self._ssl_context,
-            sasl_mechanism=self._sasl_mechanism,
-            sasl_plain_username=self._sasl_plain_username,
-            sasl_plain_password=self._sasl_plain_password,
-        )
-        self._consumer = AIOKafkaConsumer(
-            bootstrap_servers=self._servers,
-            security_protocol=self._security_protocol,
-            ssl_context=self._ssl_context,
-            sasl_mechanism=self._sasl_mechanism,
-            sasl_plain_username=self._sasl_plain_username,
-            sasl_plain_password=self._sasl_plain_password,
-        )
+        self._producer = AIOKafkaProducer(**self._client_options)
+        self._consumer = AIOKafkaConsumer(**self._client_options)
         self._clients = [self._producer, self._consumer]
         await self._producer.start()
         await self._consumer.start()
